@@ -45,9 +45,13 @@ class WallhavenSource(BaseImageSource):
             logger.debug(f"Wallhaven request failed: {exc}")
             raise SourceRequestError(f"Wallhaven request failed: {exc}") from exc
 
+        if not isinstance(payload, dict) or "error" in payload:
+            err_detail = payload.get("error") if isinstance(payload, dict) else "invalid payload"
+            raise SourceRequestError(f"Wallhaven API error: {err_detail}")
+
         items = payload.get("data")
         if not isinstance(items, list):
-            return []
+            raise SourceRequestError("Wallhaven API response missing 'data' list")
 
         for item in items:
             if len(results) >= limit:

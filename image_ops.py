@@ -68,22 +68,31 @@ def is_similar_hash(new_hash: int, seen_hashes: List[int], max_distance: int = 5
 
 
 def _has_alpha_channel(img: Image.Image) -> bool:
-    return img.mode in ("RGBA", "LA") or (
-        img.mode == "P" and "transparency" in img.info
-    )
+    return "A" in img.getbands() or "transparency" in img.info
 
 
 def _has_visible_content(img: Image.Image, min_opaque_ratio: float = 0.02) -> bool:
-    """Reject fully transparent or nearly blank alpha images."""
-    if not _has_alpha_channel(img):
+    """Reject fully transparent (RGBA/LA/P/RGB+tRNS) or uniform blank images."""
+    if _has_alpha_channel(img):
+        alpha = img.convert("RGBA").split()[-1].resize((64, 64), Image.Resampling.BILINEAR)
+        getter = getattr(alpha, "get_flattened_data", alpha.getdata)
+        pixels = list(getter())
+        if not pixels:
+            return False
+        opaque = sum(1 for a in pixels if a >= 16)
+        if (opaque / len(pixels)) < min_opaque_ratio:
+            return False
+
+    # Multi-frame animated GIFs may start on a blank fade-in frame.
+    if getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1:
         return True
-    alpha = img.convert("RGBA").split()[-1].resize((64, 64), Image.Resampling.BILINEAR)
-    getter = getattr(alpha, "get_flattened_data", alpha.getdata)
-    pixels = list(getter())
-    if not pixels:
-        return False
-    opaque = sum(1 for a in pixels if a >= 16)
-    return (opaque / len(pixels)) >= min_opaque_ratio
+
+    # Sample with NEAREST so high-frequency textures/noise are not averaged out into false blanks.
+    variants = _flatten_rgb_variants(img)
+    return any(
+        max(ImageStat.Stat(v.resize((128, 128), Image.Resampling.NEAREST)).stddev) >= 2.0
+        for v in variants
+    )
 
 
 def inspect_image_sync(

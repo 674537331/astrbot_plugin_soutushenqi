@@ -63,8 +63,19 @@ class So360ImageSource(BaseImageSource):
                     raise SourceRequestError(f"So360 request failed: {exc}") from exc
                 break
 
+            if not isinstance(payload, dict) or "error" in payload:
+                err_detail = payload.get("error") if isinstance(payload, dict) else "invalid payload"
+                raise SourceRequestError(f"So360 API error: {err_detail}")
+            errno = payload.get("errno")
+            if errno not in (None, 0, "0"):
+                raise SourceRequestError(f"So360 API errno={errno}: {payload.get('errmsg', '')}")
+
             items = payload.get("list")
-            if not isinstance(items, list) or not items:
+            if not isinstance(items, list):
+                if page_idx == 0:
+                    raise SourceRequestError("So360 API response missing 'list'")
+                break
+            if not items:
                 break
 
             for item in items:

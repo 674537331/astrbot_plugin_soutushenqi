@@ -113,12 +113,30 @@ class BingAsyncSource(BaseImageSource):
                             last_error = SourceRequestError(f"BingAsync ({host}) HTTP {resp.status}")
                             break
                         body = await resp.text(errors="ignore")
-                        had_success_response = True
                 except Exception as exc:
                     logger.debug(f"BingAsync ({host}) request failed: {exc}")
                     last_error = exc
                     break
 
+                stripped = body.lstrip()
+                if stripped.startswith("{"):
+                    try:
+                        err_json = json.loads(stripped)
+                        if isinstance(err_json, dict) and "error" in err_json:
+                            last_error = SourceRequestError(f"BingAsync ({host}) API error: {err_json['error']}")
+                            break
+                    except ValueError:
+                        pass
+
+                low_body = body.lower()
+                if any(
+                    marker in low_body
+                    for marker in ("b_captcha", "cf-challenge", "challenge-platform", "unusual traffic")
+                ):
+                    last_error = SourceRequestError(f"BingAsync ({host}) anti-bot challenge")
+                    break
+
+                had_success_response = True
                 batch = _parse_bing_async_html(body, limit - len(results), seen)
                 if not batch:
                     # Retry once without large-image filter if query is niche and page 0 is empty.

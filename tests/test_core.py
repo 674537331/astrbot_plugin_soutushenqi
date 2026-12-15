@@ -10,7 +10,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import List, Optional, Tuple
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from PIL import Image, ImageDraw
 
@@ -78,7 +78,7 @@ from astrbot_plugin_soutushenqi_pkg.models import (  # noqa: E402
 )
 from astrbot_plugin_soutushenqi_pkg.pipeline import SearchPipeline  # noqa: E402
 from astrbot_plugin_soutushenqi_pkg.sources import SourceRouter  # noqa: E402
-from astrbot_plugin_soutushenqi_pkg.sources.base import is_valid_image_url  # noqa: E402
+from astrbot_plugin_soutushenqi_pkg.sources.base import SourceRequestError, is_valid_image_url  # noqa: E402
 from astrbot_plugin_soutushenqi_pkg.vlm import parse_vlm_response  # noqa: E402
 
 
@@ -357,7 +357,15 @@ class CoreUnitTests(unittest.TestCase):
 
         # Solid-white opaque placeholder must also fail structural match against structured preview.
         solid_white = _make_image_bytes(800, 800, (255, 255, 255), pattern=0, fmt="PNG")
+        self.assertFalse(inspect_image_sync(solid_white, min_resolution=500)[0])
         self.assertFalse(matches_preview_sync(solid_white, white_thumb))
+
+        # RGB + tRNS fully transparent PNG must be rejected by inspect_image_sync and matches_preview_sync.
+        trns_buf = io.BytesIO()
+        Image.new("RGB", (800, 800), "white").save(trns_buf, format="PNG", transparency=(255, 255, 255))
+        trns_png = trns_buf.getvalue()
+        self.assertFalse(inspect_image_sync(trns_png, min_resolution=500)[0])
+        self.assertFalse(matches_preview_sync(trns_png, white_thumb))
 
     def test_static_compliance_no_core_logging_or_pydantic(self):
         py_files = [
@@ -602,11 +610,73 @@ class PipelineRegressionTests(unittest.IsolatedAsyncioTestCase):
         blank_buf = io.BytesIO()
         blank_rgba.save(blank_buf, format="PNG")
 
-        self.downloader.payloads["t1"] = thumb_buf.getvalue()
-        self.downloader.payloads["hd1"] = blank_buf.getvalue()
-        judge = AsyncMock(return_value=VLMSelectionResult([0, 1], 5))
-        result = await self.search(custom_vlm_judge=judge)
-        self.assertEqual([image.url for image in result.images], ["hd2"])
+        trns_buf = io.BytesIO()
+        Image.new("RGB", (800, 800), "white").save(trns_buf, format="PNG", transparency=(255, 255, 255))
+        solid_white = _make_image_bytes(800, 800, (255, 255, 255), pattern=0, fmt="PNG")
+
+        for bad_name, bad_bytes in (("rgba", blank_buf.getvalue()), ("trns", trns_buf.getvalue()), ("solid", solid_white)):
+            with self.subTest(bad_name=bad_name):
+                self.downloader.payloads["t1"] = thumb_buf.getvalue()
+                self.downloader.payloads["hd1"] = bad_bytes
+                judge = AsyncMock(return_value=VLMSelectionResult([0, 1], 5))
+                result = await self.search(custom_vlm_judge=judge)
+                self.assertEqual([image.url for image in result.images], ["hd2"])
+
+        # No-VLM and same-URL paths must also reject RGB+tRNS and solid-white blanks.
+        for bad_bytes in (trns_buf.getvalue(), solid_white):
+            pipe = SearchPipeline(
+                router=FakeRouter({"cat": [ImageCandidate("only")]}),
+                downloader=FakeDownloader({"only": bad_bytes}),
+            )
+            no_vlm_res = await pipe.search(keyword="cat", description="", config=SearchConfig(), use_vlm=False)
+            self.assertEqual(no_vlm_res.images, [])
+            same_url_res = await pipe.search(
+                keyword="cat",
+                description="",
+                config=SearchConfig(),
+                use_vlm=True,
+                custom_vlm_judge=AsyncMock(return_value=VLMSelectionResult([0], 5)),
+            )
+            self.assertEqual(same_url_res.images, [])
+
+    async def test_circuit_breaker_half_open_limits_concurrent_probes(self):
+        router = SourceRouter()
+
+        async def outage(*args, **kwargs):
+            await asyncio.sleep(0.01)
+            raise TimeoutError()
+
+        router.bing.search = AsyncMock(side_effect=outage)
+        router.so360.search = AsyncMock(side_effect=outage)
+
+        for _ in range(2):
+            await router.fetch_candidates(None, "cat", 1)
+        self.assertEqual(router.bing.search.await_count, 2)
+        self.assertEqual(router.so360.search.await_count, 2)
+
+        # Immediately after outage, 10 concurrent requests must not hammer either cooled-down source.
+        await asyncio.gather(*(router.fetch_candidates(None, str(i), 1) for i in range(10)))
+        self.assertEqual(router.bing.search.await_count, 2)
+        self.assertEqual(router.so360.search.await_count, 2)
+
+        # Once cooldown expires, 10 concurrent requests allow exactly 1 Half-Open probe per source.
+        router._cooldown_until["bing"] = 0.001
+        router._cooldown_until["so360"] = 0.001
+        await asyncio.gather(*(router.fetch_candidates(None, str(i), 1) for i in range(10)))
+        self.assertEqual(router.bing.search.await_count, 3)
+        self.assertEqual(router.so360.search.await_count, 3)
+
+    async def test_http_200_error_payloads_raise_source_request_error(self):
+        router = SourceRouter()
+        session = MagicMock()
+        resp = session.get.return_value.__aenter__.return_value
+        resp.status = 200
+        resp.json = AsyncMock(return_value={"error": {"code": "maxlag"}})
+        resp.text = AsyncMock(return_value='{"error":{"code":"maxlag"}}')
+
+        for source in (router.wikimedia, router.wallhaven, router.so360, router.bing):
+            with self.subTest(source=source.name), self.assertRaises(SourceRequestError):
+                await source.search(session, "cat", 1)
 
 
 def _load_plugin_entry():

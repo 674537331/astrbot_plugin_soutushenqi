@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import AsyncIterator, Dict, List, Set
+from typing import AsyncIterator, Dict, List, Set, Tuple
 
 import aiohttp
 
@@ -23,6 +23,7 @@ class SourceRouter:
 
     FAILURE_THRESHOLD = 2
     COOLDOWN_SECONDS = 600.0
+    PROBE_INTERVAL_SECONDS = 30.0
 
     def __init__(self) -> None:
         self.bing = BingAsyncSource()
@@ -32,26 +33,61 @@ class SourceRouter:
         self.soutushenqi = SoutushenqiBrowserSource()
         self._failure_counts: Dict[str, int] = {}
         self._cooldown_until: Dict[str, float] = {}
+        self._next_probe_at: Dict[str, float] = {}
+        self._probing_sources: Set[str] = set()
 
-    def _is_in_cooldown(self, source_name: str) -> bool:
+    def _is_in_cooldown(self, source_name: str, now: float | None = None) -> bool:
         until = self._cooldown_until.get(source_name, 0.0)
         if until <= 0.0:
             return False
-        if time.monotonic() >= until:
-            self._cooldown_until.pop(source_name, None)
-            self._failure_counts.pop(source_name, None)
+        cur = time.monotonic() if now is None else now
+        if cur >= until:
             return False
         return True
+
+    def _try_acquire_source(self, source_name: str, *, allow_emergency_probe: bool = False) -> Tuple[bool, bool]:
+        """Return (can_call, acquired_half_open_probe)."""
+        now = time.monotonic()
+        until = self._cooldown_until.get(source_name, 0.0)
+        if until <= 0.0:
+            return True, False
+
+        # Cooldown elapsed -> Half-Open single-flight probe
+        if now >= until:
+            if source_name in self._probing_sources:
+                return False, False
+            self._probing_sources.add(source_name)
+            return True, True
+
+        # Still inside cooldown; only allow one emergency probe after PROBE_INTERVAL_SECONDS
+        if (
+            allow_emergency_probe
+            and source_name not in self._probing_sources
+            and now >= self._next_probe_at.get(source_name, 0.0)
+        ):
+            self._probing_sources.add(source_name)
+            self._next_probe_at[source_name] = now + self.PROBE_INTERVAL_SECONDS
+            return True, True
+
+        return False, False
 
     def _record_success(self, source_name: str) -> None:
         self._failure_counts.pop(source_name, None)
         self._cooldown_until.pop(source_name, None)
+        self._next_probe_at.pop(source_name, None)
 
     def _record_failure(self, source_name: str) -> None:
+        now = time.monotonic()
+        if source_name in self._cooldown_until:
+            # Failed while half-open probing -> extend cooldown and enforce probe backoff
+            self._cooldown_until[source_name] = now + self.COOLDOWN_SECONDS
+            self._next_probe_at[source_name] = now + self.PROBE_INTERVAL_SECONDS
+            return
         count = self._failure_counts.get(source_name, 0) + 1
         self._failure_counts[source_name] = count
         if count >= self.FAILURE_THRESHOLD:
-            self._cooldown_until[source_name] = time.monotonic() + self.COOLDOWN_SECONDS
+            self._cooldown_until[source_name] = now + self.COOLDOWN_SECONDS
+            self._next_probe_at[source_name] = now + self.PROBE_INTERVAL_SECONDS
             logger.info(
                 f"SouTuShenQi: 图源 [{source_name}] 连续失败 {count} 次，进入 {int(self.COOLDOWN_SECONDS)}s 熔断冷却。"
             )
@@ -115,15 +151,21 @@ class SourceRouter:
         )
         seen_urls: Set[str] = set()
 
-        active_sources = [s for s in chain if not self._is_in_cooldown(s.name)]
-        if not active_sources and chain:
-            # Never leave all sources unavailable at once; probe the source closest to recovery.
-            earliest = min(chain, key=lambda s: self._cooldown_until.get(s.name, 0.0))
-            active_sources = [earliest]
+        now = time.monotonic()
+        all_in_cooldown = bool(chain) and all(self._is_in_cooldown(s.name, now) for s in chain)
+        emergency_target = (
+            min(chain, key=lambda s: self._next_probe_at.get(s.name, 0.0)).name
+            if all_in_cooldown
+            else None
+        )
 
         for source in chain:
-            if source not in active_sources:
-                logger.debug(f"SouTuShenQi: 图源 [{source.name}] 处于冷却期，跳过。")
+            allow_emergency = source.name == emergency_target
+            can_call, acquired_probe = self._try_acquire_source(
+                source.name, allow_emergency_probe=allow_emergency
+            )
+            if not can_call:
+                logger.debug(f"SouTuShenQi: 图源 [{source.name}] 处于冷却或探测中，跳过。")
                 continue
 
             try:
@@ -135,6 +177,9 @@ class SourceRouter:
                 logger.debug(f"Image source [{source.name}] error: {exc}")
                 self._record_failure(source.name)
                 continue
+            finally:
+                if acquired_probe:
+                    self._probing_sources.discard(source.name)
 
             # A completed response (even an empty list for a rare query) means the service is healthy.
             self._record_success(source.name)

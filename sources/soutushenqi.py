@@ -122,6 +122,8 @@ class SoutushenqiBrowserSource(BaseImageSource):
         results: List[ImageCandidate] = []
         seen: Set[str] = set()
         enough_event = asyncio.Event()
+        goto_error: Optional[Exception] = None
+        api_error: Optional[Exception] = None
 
         async with self._sem:
             context = None
@@ -147,19 +149,34 @@ class SoutushenqiBrowserSource(BaseImageSource):
                 await page.route("**/*", _route_filter)
 
                 async def _handle_response(response):
+                    nonlocal api_error
                     if len(results) >= limit:
                         return
                     if response.request.resource_type not in ("fetch", "xhr"):
                         return
+                    is_soutu_api = "soutushenqi.com" in response.url and any(
+                        tok in response.url for tok in ("search", "image", "api")
+                    )
                     if response.status != 200:
+                        if is_soutu_api and response.status >= 500:
+                            api_error = SourceRequestError(f"Soutushenqi XHR HTTP {response.status}")
                         return
                     if "image" in response.headers.get("content-type", "").lower():
                         return
                     try:
                         payload = await response.json()
-                    except Exception:
+                    except Exception as exc:
+                        if is_soutu_api:
+                            api_error = SourceRequestError(f"Soutushenqi XHR JSON invalid: {exc}")
                         return
                     if not isinstance(payload, dict):
+                        return
+                    if "error" in payload or (
+                        payload.get("code") not in (None, 0, 200, "0", "200")
+                        and not isinstance(payload.get("data"), list)
+                    ):
+                        if is_soutu_api:
+                            api_error = SourceRequestError(f"Soutushenqi API error: {payload}")
                         return
                     data_list = payload.get("data")
                     if not isinstance(data_list, list):
@@ -207,13 +224,15 @@ class SoutushenqiBrowserSource(BaseImageSource):
                     f"https://www.soutushenqi.com/image/search?searchWord={urllib.parse.quote(keyword)}"
                 )
                 try:
-                    await page.goto(
+                    nav_resp = await page.goto(
                         search_url,
                         wait_until="domcontentloaded",
                         timeout=PAGE_TIMEOUT_MS,
                     )
-                except Exception:
-                    pass
+                    if nav_resp is not None and nav_resp.status >= 400:
+                        goto_error = SourceRequestError(f"Soutushenqi HTTP {nav_resp.status}")
+                except Exception as exc:
+                    goto_error = exc
 
                 # Wait briefly for initial XHR; stop immediately once enough URLs arrive.
                 try:
@@ -253,5 +272,9 @@ class SoutushenqiBrowserSource(BaseImageSource):
                         await asyncio.wait_for(context.close(), timeout=2.0)
                     except Exception:
                         pass
+
+        if not results and (goto_error is not None or api_error is not None):
+            err = goto_error or api_error
+            raise SourceRequestError(f"Soutushenqi scrape failed: {err}") from err
 
         return results[:limit]

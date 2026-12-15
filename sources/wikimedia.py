@@ -49,7 +49,16 @@ class WikimediaCommonsSource(BaseImageSource):
             logger.debug(f"Wikimedia request failed: {exc}")
             raise SourceRequestError(f"Wikimedia request failed: {exc}") from exc
 
-        pages = payload.get("query", {}).get("pages", {})
+        if not isinstance(payload, dict) or "error" in payload:
+            err_detail = payload.get("error") if isinstance(payload, dict) else "invalid payload"
+            raise SourceRequestError(f"Wikimedia API error: {err_detail}")
+
+        query_obj = payload.get("query")
+        if query_obj is None:
+            return []
+        if not isinstance(query_obj, dict):
+            raise SourceRequestError("Wikimedia API returned malformed 'query' field")
+        pages = query_obj.get("pages", {})
         if not isinstance(pages, dict):
             return []
 
