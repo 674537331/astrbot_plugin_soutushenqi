@@ -1,7 +1,7 @@
 name: astrbot_plugin_soutushenqi
 desc: 轻量零浏览器多图源 + VLM 视觉优选智能搜图插件。支持缩略图快速选图、原图按需故障转移、多图返回、严格防配错图与自动改词重试。
 display_name: 搜图神器
-version: v3.0.5
+version: v3.0.6
 author: RyanVaderAN
 repo: https://github.com/674537331/astrbot_plugin_soutushenqi
 astrbot_version: ">=4.10.0"

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import urllib.parse
 from typing import Any, List, Optional, Set
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -154,11 +155,16 @@ class SoutushenqiBrowserSource(BaseImageSource):
                         return
                     if response.request.resource_type not in ("fetch", "xhr"):
                         return
-                    is_soutu_api = "soutushenqi.com" in response.url and any(
-                        tok in response.url for tok in ("search", "image", "api")
+                    parsed_url = urlparse(response.url)
+                    host = (parsed_url.hostname or "").lower()
+                    path = (parsed_url.path or "").lower()
+                    is_soutu_api = (
+                        (host == "soutushenqi.com" or host.endswith(".soutushenqi.com"))
+                        and not host.startswith("web-assets.")
+                        and any(tok in path for tok in ("search", "image", "api"))
                     )
                     if response.status != 200:
-                        if is_soutu_api and response.status >= 500:
+                        if is_soutu_api and (response.status in (401, 403, 429) or response.status >= 500):
                             api_error = SourceRequestError(f"Soutushenqi XHR HTTP {response.status}")
                         return
                     if "image" in response.headers.get("content-type", "").lower():

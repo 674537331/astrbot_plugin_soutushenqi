@@ -46,9 +46,115 @@ def _get_font(size: int = 24) -> ImageFont.ImageFont:
     return font
 
 
+def _has_alpha_channel(img: Image.Image) -> bool:
+    return "A" in img.getbands() or "transparency" in img.info
+
+
+def _flatten_rgb_variants(img: Image.Image) -> List[Image.Image]:
+    """Return RGB representations; for transparent images test white and dark mattes."""
+    if not _has_alpha_channel(img):
+        return [img.convert("RGB")]
+    rgba = img.convert("RGBA")
+    alpha = rgba.split()[-1]
+    variants: List[Image.Image] = []
+    for bg_color in ((255, 255, 255), (28, 32, 38)):
+        bg = Image.new("RGB", rgba.size, bg_color)
+        bg.paste(rgba, mask=alpha)
+        variants.append(bg)
+    return variants
+
+
+def _frame_has_visible_content(frame: Image.Image, min_opaque_ratio: float = 0.02) -> bool:
+    """Check whether a single image frame contains visible non-blank content."""
+    if _has_alpha_channel(frame):
+        alpha = frame.convert("RGBA").split()[-1].resize((64, 64), Image.Resampling.BILINEAR)
+        getter = getattr(alpha, "get_flattened_data", alpha.getdata)
+        pixels = list(getter())
+        if not pixels:
+            return False
+        opaque = sum(1 for a in pixels if a >= 16)
+        if (opaque / len(pixels)) < min_opaque_ratio:
+            return False
+
+    # Sample at two coprime NEAREST dimensions so regular stripe/grid patterns never alias to 0 variance.
+    variants = _flatten_rgb_variants(frame)
+    for v in variants:
+        for dim in (128, 97):
+            if max(ImageStat.Stat(v.resize((dim, dim), Image.Resampling.NEAREST)).stddev) >= 2.0:
+                return True
+    return False
+
+
+def _select_representative_frame(img: Image.Image) -> Image.Image:
+    """Return a visible frame copy for animated images, avoiding transparent/blank intro frames."""
+    n_frames = int(getattr(img, "n_frames", 1) or 1)
+    if not getattr(img, "is_animated", False) or n_frames <= 1:
+        return img
+
+    sample_limit = min(n_frames, 8)
+    step = max(1, n_frames // sample_limit)
+    indices = list(range(0, n_frames, step))[:sample_limit]
+    if 1 not in indices and n_frames > 1:
+        indices.insert(1, 1)
+
+    fallback_copy: Optional[Image.Image] = None
+    try:
+        for idx in indices:
+            img.seek(idx)
+            frame = img.copy()
+            if fallback_copy is None:
+                fallback_copy = frame
+            if _frame_has_visible_content(frame):
+                return frame
+    except Exception:
+        pass
+    finally:
+        try:
+            img.seek(0)
+        except Exception:
+            pass
+    return fallback_copy or img
+
+
+def _has_visible_content(img: Image.Image, min_opaque_ratio: float = 0.02) -> bool:
+    """Reject fully transparent (RGBA/LA/P/RGB+tRNS) or uniform blank images, supporting animated GIFs."""
+    n_frames = int(getattr(img, "n_frames", 1) or 1)
+    if getattr(img, "is_animated", False) and n_frames > 1:
+        rep = _select_representative_frame(img)
+        return _frame_has_visible_content(rep, min_opaque_ratio=min_opaque_ratio)
+    return _frame_has_visible_content(img, min_opaque_ratio=min_opaque_ratio)
+
+
+def _composite_for_display(img: Image.Image) -> Image.Image:
+    """Composite a transparent image onto whichever matte (white or dark slate) preserves highest contrast."""
+    rep = _select_representative_frame(img)
+    if not _has_alpha_channel(rep):
+        return rep.convert("RGB")
+
+    rgba = rep.convert("RGBA")
+    thumb = rgba.copy()
+    thumb.thumbnail((128, 128), Image.Resampling.BILINEAR)
+    thumb_alpha = thumb.split()[-1]
+
+    best_bg = (255, 255, 255)
+    best_std = -1.0
+    for bg_color in ((255, 255, 255), (28, 32, 38)):
+        probe = Image.new("RGB", thumb.size, bg_color)
+        probe.paste(thumb, mask=thumb_alpha)
+        std = sum(ImageStat.Stat(probe).stddev) / 3
+        if std > best_std:
+            best_std = std
+            best_bg = bg_color
+
+    canvas = Image.new("RGB", rgba.size, best_bg)
+    canvas.paste(rgba, mask=rgba.split()[-1])
+    return canvas
+
+
 def compute_dhash(img: Image.Image) -> int:
-    """Compute a 64-bit difference hash (dHash) resistant to minor scaling/brightness shifts."""
-    gray = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    """Compute a 64-bit difference hash (dHash) after contrast-preserving alpha compositing."""
+    display_img = _composite_for_display(img)
+    gray = display_img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
     getter = getattr(gray, "get_flattened_data", gray.getdata)
     pixels = list(getter())
     bits = 0
@@ -65,34 +171,6 @@ def hamming_distance(h1: int, h2: int) -> int:
 
 def is_similar_hash(new_hash: int, seen_hashes: List[int], max_distance: int = 5) -> bool:
     return any(hamming_distance(new_hash, existing) <= max_distance for existing in seen_hashes)
-
-
-def _has_alpha_channel(img: Image.Image) -> bool:
-    return "A" in img.getbands() or "transparency" in img.info
-
-
-def _has_visible_content(img: Image.Image, min_opaque_ratio: float = 0.02) -> bool:
-    """Reject fully transparent (RGBA/LA/P/RGB+tRNS) or uniform blank images."""
-    if _has_alpha_channel(img):
-        alpha = img.convert("RGBA").split()[-1].resize((64, 64), Image.Resampling.BILINEAR)
-        getter = getattr(alpha, "get_flattened_data", alpha.getdata)
-        pixels = list(getter())
-        if not pixels:
-            return False
-        opaque = sum(1 for a in pixels if a >= 16)
-        if (opaque / len(pixels)) < min_opaque_ratio:
-            return False
-
-    # Multi-frame animated GIFs may start on a blank fade-in frame.
-    if getattr(img, "is_animated", False) and getattr(img, "n_frames", 1) > 1:
-        return True
-
-    # Sample with NEAREST so high-frequency textures/noise are not averaged out into false blanks.
-    variants = _flatten_rgb_variants(img)
-    return any(
-        max(ImageStat.Stat(v.resize((128, 128), Image.Resampling.NEAREST)).stddev) >= 2.0
-        for v in variants
-    )
 
 
 def inspect_image_sync(
@@ -134,7 +212,7 @@ def build_padded_collage_sync(
     for idx, raw in enumerate(images):
         try:
             with Image.open(io.BytesIO(raw)) as img:
-                rgb = img.convert("RGB")
+                rgb = _composite_for_display(img)
                 # ImageOps.pad preserves full composition instead of cropping heads/edges off.
                 padded = ImageOps.pad(
                     rgb,
@@ -185,7 +263,7 @@ def prepare_thumb_for_vlm_sync(raw: bytes, max_edge: int = 768) -> Optional[byte
     """Normalize a single candidate image to compact JPEG bytes for multi_image VLM mode."""
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            rgb = img.convert("RGB")
+            rgb = _composite_for_display(img)
             if max(rgb.size) > max_edge:
                 rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
@@ -193,20 +271,6 @@ def prepare_thumb_for_vlm_sync(raw: bytes, max_edge: int = 768) -> Optional[byte
             return buf.getvalue()
     except Exception:
         return None
-
-
-def _flatten_rgb_variants(img: Image.Image) -> List[Image.Image]:
-    """Return RGB representations; for transparent images test white and black mattes."""
-    if not _has_alpha_channel(img):
-        return [img.convert("RGB")]
-    rgba = img.convert("RGBA")
-    alpha = rgba.split()[-1]
-    variants: List[Image.Image] = []
-    for bg_color in ((255, 255, 255), (0, 0, 0)):
-        bg = Image.new("RGB", rgba.size, bg_color)
-        bg.paste(rgba, mask=alpha)
-        variants.append(bg)
-    return variants
 
 
 def matches_preview_sync(original: bytes, preview: bytes) -> bool:
@@ -217,9 +281,11 @@ def matches_preview_sync(original: bytes, preview: bytes) -> bool:
         with Image.open(io.BytesIO(original)) as full, Image.open(io.BytesIO(preview)) as thumb:
             if not _has_visible_content(full):
                 return False
-            full.thumbnail((256, 256))
-            thumb.thumbnail((256, 256))
-            ref_variants = _flatten_rgb_variants(thumb)
+            full_rep = _select_representative_frame(full)
+            thumb_rep = _select_representative_frame(thumb)
+            full_rep.thumbnail((256, 256))
+            thumb_rep.thumbnail((256, 256))
+            ref_variants = _flatten_rgb_variants(thumb_rep)
             ref_data = [
                 (
                     v.resize((24, 24)),
@@ -230,8 +296,8 @@ def matches_preview_sync(original: bytes, preview: bytes) -> bool:
             ]
             # Compare RGB, contrast variance, and dHash structure so blank/solid placeholders
             # cannot slip through against a mostly-white preview containing a small subject.
-            for rgb in _flatten_rgb_variants(full):
-                for view in (rgb, ImageOps.fit(rgb, thumb.size)):
+            for rgb in _flatten_rgb_variants(full_rep):
+                for view in (rgb, ImageOps.fit(rgb, thumb_rep.size)):
                     sample = view.resize((24, 24))
                     sample_std = sum(ImageStat.Stat(sample).stddev) / 3
                     sample_hash = compute_dhash(view)
@@ -274,13 +340,20 @@ def format_for_delivery_sync(
             if fmt in ("JPEG", "PNG") and len(img_bytes) <= max_bytes and max(img.size) <= max_edge:
                 return img_bytes
 
-            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
-                rgba = img.convert("RGBA")
-                bg = Image.new("RGB", rgba.size, (255, 255, 255))
-                bg.paste(rgba, mask=rgba.split()[-1])
-                work = bg
+            # For transparent images, try preserving RGBA PNG first (resized if needed) before JPEG fallback.
+            if _has_alpha_channel(img):
+                rgba = _select_representative_frame(img).convert("RGBA")
+                scale = max(max_edge / max(rgba.size), min_resolution / min(rgba.size))
+                if scale < 1:
+                    size = tuple(round(edge * scale) for edge in rgba.size)
+                    rgba = rgba.resize(size, Image.Resampling.LANCZOS)
+                png_buf = io.BytesIO()
+                rgba.save(png_buf, format="PNG", optimize=True)
+                if png_buf.tell() <= max_bytes:
+                    return png_buf.getvalue()
+                work = _composite_for_display(rgba)
             else:
-                work = img.convert("RGB")
+                work = _select_representative_frame(img).convert("RGB")
 
             # Preserve the configured minimum even for very wide or tall images.
             scale = max(max_edge / max(work.size), min_resolution / min(work.size))

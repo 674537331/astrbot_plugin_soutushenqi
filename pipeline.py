@@ -200,22 +200,31 @@ class SearchPipeline:
                 connect_timeout=4.0,
                 read_timeout=6.0,
             )
-            if not raw and cand.thumb_url and cand.thumb_url != cand.full_url:
-                cand = replace(cand, thumb_url="")
-                raw = await self.downloader.fetch_bytes(
+            ok = False
+            dhash = 0
+            if raw:
+                # For thumbnails we only validate decode + visible content + aspect ratio.
+                ok, _, _, dhash = await loop.run_in_executor(
+                    None, inspect_image_sync, raw, 64, 4.5
+                )
+
+            if not ok and cand.thumb_url and cand.thumb_url != cand.full_url:
+                raw_full = await self.downloader.fetch_bytes(
                     cand.full_url,
                     referer=cand.referer,
                     max_bytes=8 * 1024 * 1024,
                     connect_timeout=4.0,
                     read_timeout=6.0,
                 )
-            if not raw:
-                return None
-            # For thumbnails we only validate decode + reasonable aspect ratio (full resolution checked in Stage 2).
-            ok, _, _, dhash = await loop.run_in_executor(
-                None, inspect_image_sync, raw, 64, 4.5
-            )
-            if not ok:
+                if raw_full:
+                    ok_full, _, _, dhash_full = await loop.run_in_executor(
+                        None, inspect_image_sync, raw_full, 64, 4.5
+                    )
+                    if ok_full:
+                        cand = replace(cand, thumb_url="")
+                        raw, ok, dhash = raw_full, True, dhash_full
+
+            if not ok or not raw:
                 return None
             return cand, raw, dhash
 
@@ -259,11 +268,13 @@ class SearchPipeline:
         needed: int,
         min_resolution: int,
         max_send_bytes: int,
+        seen_hashes: Optional[List[int]] = None,
     ) -> List[SelectedImage]:
         """Stage 2: Download full-resolution originals for VLM-ranked candidates with automatic failover."""
         loop = asyncio.get_running_loop()
         selected: List[SelectedImage] = []
-        seen_hashes: List[int] = []
+        if seen_hashes is None:
+            seen_hashes = []
 
         for idx in ranked_indices:
             if len(selected) >= needed:
@@ -453,36 +464,80 @@ class SearchPipeline:
         last_miss = None
         for round_idx in range(max_rounds):
             originals_failed = False
+            collected: List[SelectedImage] = []
+            collected_hashes: List[int] = []
+            last_reason = ""
+
             async for previews in self._preview_batches(current_keyword, category, config):
+                if collected_hashes:
+                    # Skip previews visually identical to images already accepted in an earlier batch.
+                    filtered_previews: List[Tuple[ImageCandidate, bytes]] = []
+                    for cand, raw in previews:
+                        ok_p, _, _, p_hash = await asyncio.to_thread(inspect_image_sync, raw, 1, 0)
+                        if ok_p and is_similar_hash(p_hash, collected_hashes, max_distance=5):
+                            continue
+                        filtered_previews.append((cand, raw))
+                    if not filtered_previews:
+                        continue
+                    previews = filtered_previews
+
+                remaining_needed = req_count - len(collected)
                 result, reviewed = await self._judge_thumbs(
-                    previews, eval_desc, req_count, config, judge_fn
+                    previews, eval_desc, remaining_needed, config, judge_fn
                 )
                 if result.errored:
+                    if collected:
+                        outcome = SearchOutcome(
+                            images=collected, reason=last_reason, used_keyword=current_keyword,
+                        )
+                        if cacheable:
+                            self._cache_put(cache_key, outcome)
+                        return outcome
                     return SearchOutcome(
                         error=result.reason or "视觉模型评审失败，请稍后重试。",
                         used_keyword=current_keyword,
                     )
                 if not result.ranked_indices or result.confidence < config.vlm_min_confidence:
+                    if collected:
+                        outcome = SearchOutcome(
+                            images=collected, reason=last_reason, used_keyword=current_keyword,
+                        )
+                        if cacheable:
+                            self._cache_put(cache_key, outcome)
+                        return outcome
                     last_miss = current_keyword, result, reviewed
                     break
 
                 selected = await self._download_ranked_originals(
                     reviewed,
                     result.ranked_indices,
-                    needed=req_count,
+                    needed=remaining_needed,
                     min_resolution=config.min_resolution,
                     max_send_bytes=config.max_send_size_bytes,
+                    seen_hashes=collected_hashes,
                 )
                 if selected:
+                    collected.extend(selected)
+                    if result.reason:
+                        last_reason = result.reason
+                    if len(collected) >= req_count:
+                        outcome = SearchOutcome(
+                            images=collected, reason=last_reason, used_keyword=current_keyword,
+                        )
+                        if cacheable:
+                            self._cache_put(cache_key, outcome)
+                        return outcome
+                    continue
+                # Try any remaining sources, never retry the rejected originals as fallbacks.
+                originals_failed = True
+            else:
+                if collected:
                     outcome = SearchOutcome(
-                        images=selected, reason=result.reason, used_keyword=current_keyword,
+                        images=collected, reason=last_reason, used_keyword=current_keyword,
                     )
                     if cacheable:
                         self._cache_put(cache_key, outcome)
                     return outcome
-                # Try any remaining sources, never retry the rejected originals as fallbacks.
-                originals_failed = True
-            else:
                 if originals_failed:
                     return SearchOutcome(
                         error="已找到匹配图片，但原图下载失败或未通过画面、分辨率及体积校验。",

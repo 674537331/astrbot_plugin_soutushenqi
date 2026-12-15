@@ -15,7 +15,7 @@ from astrbot.api.star import Context, Star, register
 from .models import SearchConfig, SearchOutcome, SelectedImage
 from .pipeline import SearchPipeline
 
-PLUGIN_VERSION = "v3.0.5"
+PLUGIN_VERSION = "v3.0.6"
 FALLBACK_CACHE_TTL = 300.0
 SEARCH_TIMEOUT_SECONDS = 90
 FallbackKey = Tuple[str, str]
@@ -152,24 +152,27 @@ class SouTuShenQiPlugin(Star):
             self._fallback_cache.pop(key, None)
             self._pending_searches[key] = token
 
-        try:
+        async def _execute_search() -> SearchOutcome:
             provider_id, provider = ("", None)
             if use_vlm:
                 provider_id, provider = await self._resolve_vlm(event)
+            return await self.pipeline.search(
+                keyword=keyword,
+                description=description,
+                category=category,
+                count=count,
+                use_vlm=use_vlm,
+                miss_strategy=miss_strategy,
+                config=cfg,
+                vlm_context=self.context,
+                vlm_provider_id=provider_id,
+                vlm_provider=provider,
+                keep_fallback=key is not None,
+            )
+
+        try:
             outcome = await asyncio.wait_for(
-                self.pipeline.search(
-                    keyword=keyword,
-                    description=description,
-                    category=category,
-                    count=count,
-                    use_vlm=use_vlm,
-                    miss_strategy=miss_strategy,
-                    config=cfg,
-                    vlm_context=self.context,
-                    vlm_provider_id=provider_id,
-                    vlm_provider=provider,
-                    keep_fallback=key is not None,
-                ),
+                _execute_search(),
                 timeout=SEARCH_TIMEOUT_SECONDS,
             )
             if outcome.discarded_no_match and outcome.fallback_candidate is not None:

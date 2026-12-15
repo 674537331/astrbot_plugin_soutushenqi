@@ -367,6 +367,49 @@ class CoreUnitTests(unittest.TestCase):
         self.assertFalse(inspect_image_sync(trns_png, min_resolution=500)[0])
         self.assertFalse(matches_preview_sync(trns_png, white_thumb))
 
+    def test_v306_alpha_compositing_stripes_and_gif_intro(self):
+        from astrbot_plugin_soutushenqi_pkg.image_ops import prepare_thumb_for_vlm_sync
+
+        # White-on-transparent 2100x2100 PNG must preserve visibility both as PNG and when JPEG-budget forced.
+        white_icon = Image.new("RGBA", (2100, 2100), (0, 0, 0, 0))
+        ImageDraw.Draw(white_icon).ellipse((500, 500, 1600, 1600), fill=(255, 255, 255, 255))
+        buf = io.BytesIO()
+        white_icon.save(buf, format="PNG")
+        for budget in (4 * 1024 * 1024, 64 * 1024):
+            delivered = format_for_delivery_sync(buf.getvalue(), max_bytes=budget, min_resolution=500)
+            self.assertTrue(delivered)
+            self.assertTrue(inspect_image_sync(delivered, min_resolution=500)[0])
+
+        # Black circle vs black triangle on transparent backgrounds must produce distinct dHashes and visible VLM inputs.
+        c_im = Image.new("RGBA", (640, 640), (0, 0, 0, 0))
+        ImageDraw.Draw(c_im).ellipse((160, 160, 480, 480), fill="black")
+        t_im = Image.new("RGBA", (640, 640), (0, 0, 0, 0))
+        ImageDraw.Draw(t_im).polygon([(0, 600), (320, 20), (600, 600)], fill="black")
+        c_buf, t_buf = io.BytesIO(), io.BytesIO()
+        c_im.save(c_buf, format="PNG")
+        t_im.save(t_buf, format="PNG")
+        _, _, _, h_c = inspect_image_sync(c_buf.getvalue(), min_resolution=500)
+        _, _, _, h_t = inspect_image_sync(t_buf.getvalue(), min_resolution=500)
+        self.assertFalse(is_similar_hash(h_c, [h_t]))
+        self.assertIsNotNone(prepare_thumb_for_vlm_sync(c_buf.getvalue()))
+
+        # 1024x1024 4px alternating stripes must not be misclassified as blank.
+        stripes = Image.new("RGB", (1024, 1024), "white")
+        s_draw = ImageDraw.Draw(stripes)
+        for x in range(0, 1024, 8):
+            s_draw.rectangle((x, 0, x + 3, 1023), fill="black")
+        s_buf = io.BytesIO()
+        stripes.save(s_buf, format="PNG")
+        self.assertTrue(inspect_image_sync(s_buf.getvalue(), min_resolution=500)[0])
+
+        # Animated GIF with transparent frame 0 and visible frame 1 must pass validation.
+        f0 = Image.new("RGBA", (640, 640), (0, 0, 0, 0))
+        f1 = f0.copy()
+        ImageDraw.Draw(f1).ellipse((80, 80, 560, 560), fill="red")
+        g_buf = io.BytesIO()
+        f0.save(g_buf, format="GIF", save_all=True, append_images=[f1], duration=[50, 950], loop=0)
+        self.assertTrue(inspect_image_sync(g_buf.getvalue(), min_resolution=500)[0])
+
     def test_static_compliance_no_core_logging_or_pydantic(self):
         py_files = [
             *PLUGIN_ROOT.glob("*.py"),
