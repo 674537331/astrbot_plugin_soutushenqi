@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import time
 from collections import OrderedDict
-from typing import Any, Callable, Coroutine, List, Optional, Tuple
+from dataclasses import astuple, replace
+from typing import Any, AsyncIterator, Callable, Coroutine, List, Optional, Tuple
+
+from PIL import Image
 
 from .downloader import SafeImageDownloader
 from .image_ops import (
@@ -12,6 +16,7 @@ from .image_ops import (
     format_for_delivery_sync,
     inspect_image_sync,
     is_similar_hash,
+    matches_preview_sync,
     prepare_thumb_for_vlm_sync,
 )
 from .models import (
@@ -34,6 +39,21 @@ VLMJudgeFn = Callable[
     [List[bytes], str, int, List[str], bool, int],
     Coroutine[Any, Any, VLMSelectionResult],
 ]
+CacheKey = Tuple[str, str, str, int, bool, str, tuple]
+
+
+def _prepare_delivery(
+    candidate: ImageCandidate, raw: bytes, min_resolution: int, max_send_bytes: int
+) -> Optional[SelectedImage]:
+    data = format_for_delivery_sync(raw, max_bytes=max_send_bytes, min_resolution=min_resolution)
+    if not data or len(data) > max_send_bytes:
+        return None
+    with Image.open(io.BytesIO(data)) as image:
+        width, height = image.size
+    return SelectedImage(
+        url=candidate.full_url, data=data, title=candidate.title, source=candidate.source,
+        width=width, height=height,
+    )
 
 
 class SearchPipeline:
@@ -49,15 +69,16 @@ class SearchPipeline:
         self.router = router or SourceRouter()
         self.downloader = downloader or SafeImageDownloader(concurrency=16)
         self._vlm_semaphore = asyncio.Semaphore(vlm_concurrency)
-        self._query_cache: OrderedDict[Tuple[str, str, str, int, bool], Tuple[float, SearchOutcome]] = OrderedDict()
+        self._query_cache: OrderedDict[CacheKey, Tuple[float, SearchOutcome]] = OrderedDict()
         self._max_cache_entries = 48
 
     async def close(self) -> None:
+        self._query_cache.clear()
         await self.router.close()
         await self.downloader.close()
 
     def _cache_get(
-        self, key: Tuple[str, str, str, int, bool], ttl: int
+        self, key: CacheKey, ttl: int
     ) -> Optional[SearchOutcome]:
         item = self._query_cache.get(key)
         if item is None:
@@ -69,13 +90,30 @@ class SearchPipeline:
         self._query_cache.move_to_end(key)
         return outcome
 
-    def _cache_put(self, key: Tuple[str, str, str, int, bool], outcome: SearchOutcome) -> None:
+    def _cache_put(self, key: CacheKey, outcome: SearchOutcome) -> None:
         if not outcome.images:
             return
         self._query_cache[key] = (time.monotonic(), outcome)
         self._query_cache.move_to_end(key)
         while len(self._query_cache) > self._max_cache_entries:
             self._query_cache.popitem(last=False)
+
+    async def _candidate_batches(
+        self, keyword: str, category: str, limit: int, config: SearchConfig,
+    ) -> AsyncIterator[List[ImageCandidate]]:
+        session = await self.downloader.get_session()
+        options = dict(
+            limit=limit,
+            category=category,
+            min_resolution=config.min_resolution,
+            enable_soutushenqi_browser=config.enable_soutushenqi_browser,
+        )
+        if not hasattr(self.router, "iter_candidate_batches"):
+            # Support v3.0.0 routers with a single pooled result.
+            yield await self.router.fetch_candidates(session, keyword, **options)
+            return
+        async for batch in self.router.iter_candidate_batches(session, keyword, **options):
+            yield batch
 
     async def _stream_download_valid_originals(
         self,
@@ -84,22 +122,24 @@ class SearchPipeline:
         needed: int,
         min_resolution: int,
         max_send_bytes: int,
+        seen_hashes: Optional[List[int]] = None,
     ) -> List[SelectedImage]:
         """Concurrently download & validate full-res images; cancel remaining tasks immediately once full."""
         loop = asyncio.get_running_loop()
         selected: List[SelectedImage] = []
-        seen_hashes: List[int] = []
+        if seen_hashes is None:
+            seen_hashes = []
 
-        async def _worker(cand: ImageCandidate) -> Optional[Tuple[ImageCandidate, bytes, int, int, int]]:
+        async def _worker(cand: ImageCandidate) -> Optional[Tuple[ImageCandidate, bytes, int]]:
             raw = await self.downloader.fetch_bytes(cand.full_url, referer=cand.referer)
             if not raw:
                 return None
-            ok, w, h, dhash = await loop.run_in_executor(
+            ok, _, _, dhash = await loop.run_in_executor(
                 None, inspect_image_sync, raw, min_resolution
             )
             if not ok:
                 return None
-            return cand, raw, w, h, dhash
+            return cand, raw, dhash
 
         pool = list(candidates)
         while pool and len(selected) < needed:
@@ -115,30 +155,20 @@ class SearchPipeline:
                         break
                     try:
                         res = await coro
-                    except asyncio.CancelledError:
-                        break
                     except Exception:
                         continue
                     if res is None:
                         continue
-                    cand, raw, w, h, dhash = res
+                    cand, raw, dhash = res
                     if is_similar_hash(dhash, seen_hashes, max_distance=5):
                         continue
+                    image = await asyncio.to_thread(
+                        _prepare_delivery, cand, raw, min_resolution, max_send_bytes
+                    )
+                    if image is None:
+                        continue
                     seen_hashes.append(dhash)
-                    formatted = await loop.run_in_executor(
-                        None,
-                        lambda b=raw: format_for_delivery_sync(b, max_bytes=max_send_bytes),
-                    )
-                    selected.append(
-                        SelectedImage(
-                            url=cand.full_url,
-                            data=formatted,
-                            title=cand.title,
-                            source=cand.source,
-                            width=w,
-                            height=h,
-                        )
-                    )
+                    selected.append(image)
                     if len(selected) >= needed:
                         break
             finally:
@@ -154,11 +184,13 @@ class SearchPipeline:
         candidates: List[ImageCandidate],
         *,
         target_count: int,
+        seen_hashes: Optional[List[int]] = None,
     ) -> List[Tuple[ImageCandidate, bytes]]:
         """Stage 1: Download lightweight thumbnails concurrently and deduplicate via dHash."""
         loop = asyncio.get_running_loop()
         ready: List[Tuple[ImageCandidate, bytes]] = []
-        seen_hashes: List[int] = []
+        if seen_hashes is None:
+            seen_hashes = []
 
         async def _worker(cand: ImageCandidate) -> Optional[Tuple[ImageCandidate, bytes, int]]:
             url = cand.preview_url
@@ -170,6 +202,7 @@ class SearchPipeline:
                 read_timeout=6.0,
             )
             if not raw and cand.thumb_url and cand.thumb_url != cand.full_url:
+                cand = replace(cand, thumb_url="")
                 raw = await self.downloader.fetch_bytes(
                     cand.full_url,
                     referer=cand.referer,
@@ -196,13 +229,10 @@ class SearchPipeline:
 
             tasks = [asyncio.create_task(_worker(c)) for c in batch]
             try:
-                for coro in asyncio.as_completed(tasks):
-                    if len(ready) >= target_count:
-                        break
+                # Tasks run concurrently, but only source rank determines the first valid preview.
+                for task in tasks:
                     try:
-                        res = await coro
-                    except asyncio.CancelledError:
-                        break
+                        res = await task
                     except Exception:
                         continue
                     if res is None:
@@ -243,76 +273,59 @@ class SearchPipeline:
                 continue
 
             cand, thumb_bytes = thumb_items[idx]
-            raw = await self.downloader.fetch_bytes(cand.full_url, referer=cand.referer)
-            chosen_bytes: Optional[bytes] = None
-            w = h = dhash = 0
-
-            if raw:
-                ok, w, h, dhash = await loop.run_in_executor(
-                    None, inspect_image_sync, raw, min_resolution
-                )
-                if ok:
-                    chosen_bytes = raw
-
-            # If original URL failed or was blocked, gracefully fall back to the thumbnail only if reasonably sharp.
-            if chosen_bytes is None and thumb_bytes:
-                ok_t, tw, th, tdhash = await loop.run_in_executor(
-                    None, inspect_image_sync, thumb_bytes, min(min_resolution, 320)
-                )
-                if ok_t and len(ranked_indices) == 1:
-                    chosen_bytes, w, h, dhash = thumb_bytes, tw, th, tdhash
-
-            if chosen_bytes is None:
-                continue
-            if is_similar_hash(dhash, seen_hashes, max_distance=5):
+            raw = thumb_bytes
+            if cand.preview_url != cand.full_url:
+                raw = await self.downloader.fetch_bytes(cand.full_url, referer=cand.referer)
+            if not raw and len(ranked_indices) == 1:
+                raw = thumb_bytes
+            if not raw:
                 continue
 
+            ok, _, _, dhash = await loop.run_in_executor(
+                None, inspect_image_sync, raw, min_resolution
+            )
+            if not ok or is_similar_hash(dhash, seen_hashes, max_distance=5):
+                continue
+            if not await asyncio.to_thread(matches_preview_sync, raw, thumb_bytes):
+                continue
+
+            image = await asyncio.to_thread(
+                _prepare_delivery, cand, raw, min_resolution, max_send_bytes
+            )
+            if image is None:
+                continue
             seen_hashes.append(dhash)
-            formatted = await loop.run_in_executor(
-                None,
-                lambda b=chosen_bytes: format_for_delivery_sync(b, max_bytes=max_send_bytes),
-            )
-            selected.append(
-                SelectedImage(
-                    url=cand.full_url,
-                    data=formatted,
-                    title=cand.title,
-                    source=cand.source,
-                    width=w,
-                    height=h,
-                )
-            )
+            selected.append(image)
 
         return selected
 
-    async def _run_single_vlm_round(
+    async def _preview_batches(
+        self, keyword: str, category: str, config: SearchConfig,
+    ) -> AsyncIterator[List[Tuple[ImageCandidate, bytes]]]:
+        thumbs = []
+        seen_hashes = []
+        async for candidates in self._candidate_batches(
+            keyword, category, config.batch_size * 3, config
+        ):
+            thumbs.extend(await self._stream_download_thumbs(
+                candidates, target_count=config.batch_size - len(thumbs), seen_hashes=seen_hashes,
+            ))
+            if len(thumbs) >= config.batch_size:
+                yield thumbs
+                # If ranked originals failed, another host may serve the same preview successfully.
+                thumbs = []
+                seen_hashes.clear()
+        if thumbs:
+            yield thumbs
+
+    async def _judge_thumbs(
         self,
-        *,
-        keyword: str,
+        thumb_items: List[Tuple[ImageCandidate, bytes]],
         description: str,
-        category: str,
         count: int,
         config: SearchConfig,
         vlm_judge: VLMJudgeFn,
     ) -> Tuple[VLMSelectionResult, List[Tuple[ImageCandidate, bytes]]]:
-        session = await self.downloader.get_session()
-        candidates = await self.router.fetch_candidates(
-            session,
-            keyword,
-            limit=config.batch_size * 3,
-            category=category,
-            min_resolution=config.min_resolution,
-            enable_soutushenqi_browser=config.enable_soutushenqi_browser,
-        )
-        if not candidates:
-            return VLMSelectionResult(errored=True, reason="图源未返回候选结果"), []
-
-        thumb_items = await self._stream_download_thumbs(
-            candidates, target_count=config.batch_size
-        )
-        if not thumb_items:
-            return VLMSelectionResult(errored=True, reason="候选缩略图下载全部失败"), []
-
         loop = asyncio.get_running_loop()
         if config.vlm_input_mode == "multi_image":
             prepared: List[bytes] = []
@@ -363,50 +376,54 @@ class SearchPipeline:
         vlm_provider_id: str = "",
         vlm_provider: Any = None,
         custom_vlm_judge: Optional[VLMJudgeFn] = None,
+        keep_fallback: bool = True,
     ) -> SearchOutcome:
         """Execute end-to-end search with optional VLM selection, retry, failover, and caching."""
         clean_keyword = keyword.strip()
-        eval_desc = (description or clean_keyword).strip()
+        details = description.strip() if description else ""
+        eval_desc = clean_keyword
+        if details and details != clean_keyword:
+            eval_desc = f"主体：{clean_keyword}；补充要求：{details}"
         req_count = max(1, min(int(count), 4))
 
-        cache_key = (clean_keyword.lower(), eval_desc.lower(), category.lower(), req_count, use_vlm)
-        cached = self._cache_get(cache_key, config.cache_ttl_seconds)
-        if cached is not None:
-            logger.info(f"SouTuShenQi: 命中缓存 [{clean_keyword}]")
-            return cached
+        if use_vlm and custom_vlm_judge is None and not (vlm_provider_id or vlm_provider):
+            return SearchOutcome(error="没有可用的视觉模型，请检查模型配置。", used_keyword=clean_keyword)
 
-        # Fast path: VLM disabled or unavailable -> stream only the exact `req_count` valid originals!
-        has_vlm = custom_vlm_judge is not None or bool(vlm_provider_id or vlm_provider)
-        if not use_vlm or not has_vlm:
-            session = await self.downloader.get_session()
-            candidates = await self.router.fetch_candidates(
-                session,
-                clean_keyword,
-                limit=max(req_count * 6, 12),
-                category=category,
-                min_resolution=config.min_resolution,
-                enable_soutushenqi_browser=config.enable_soutushenqi_browser,
-            )
-            if not candidates:
-                return SearchOutcome(error="未找到可访问的图像候选资源。", used_keyword=clean_keyword)
+        # A callback or an anonymous provider has no stable model identity for cache reuse.
+        cacheable = not use_vlm or (bool(vlm_provider_id) and custom_vlm_judge is None)
+        cache_key = (
+            clean_keyword.lower(), eval_desc.lower(), category.lower(), req_count,
+            use_vlm, vlm_provider_id, astuple(config),
+        )
+        if cacheable:
+            cached = self._cache_get(cache_key, config.cache_ttl_seconds)
+            if cached is not None:
+                logger.info(f"SouTuShenQi: 命中缓存 [{clean_keyword}]")
+                return cached
 
-            images = await self._stream_download_valid_originals(
-                candidates,
-                needed=req_count,
-                min_resolution=config.min_resolution,
-                max_send_bytes=config.max_send_size_bytes,
-            )
+        if not use_vlm:
+            images = []
+            seen_hashes = []
+            async for candidates in self._candidate_batches(
+                clean_keyword, category, max(req_count * 6, 12), config
+            ):
+                images.extend(await self._stream_download_valid_originals(
+                    candidates,
+                    needed=req_count - len(images),
+                    min_resolution=config.min_resolution,
+                    max_send_bytes=config.max_send_size_bytes,
+                    seen_hashes=seen_hashes,
+                ))
+                if len(images) >= req_count:
+                    break
+
             if not images:
                 return SearchOutcome(
-                    error="未找到符合分辨率要求且可下载的高清图片。",
+                    error="未找到符合分辨率和体积要求且可下载的图片。",
                     used_keyword=clean_keyword,
                 )
 
-            outcome = SearchOutcome(
-                images=images,
-                is_fallback=use_vlm and not has_vlm,
-                used_keyword=clean_keyword,
-            )
+            outcome = SearchOutcome(images=images, used_keyword=clean_keyword)
             self._cache_put(cache_key, outcome)
             return outcome
 
@@ -434,71 +451,65 @@ class SearchPipeline:
 
         current_keyword = clean_keyword
         max_rounds = 2 if config.enable_vlm_retry else 1
-        last_vlm = VLMSelectionResult()
-        last_thumbs: List[Tuple[ImageCandidate, bytes]] = []
-
+        last_miss = None
         for round_idx in range(max_rounds):
-            vlm_res, thumb_items = await self._run_single_vlm_round(
-                keyword=current_keyword,
-                description=eval_desc,
-                category=category,
-                count=req_count,
-                config=config,
-                vlm_judge=judge_fn,
-            )
-            last_vlm = vlm_res
-            if thumb_items:
-                last_thumbs = thumb_items
+            originals_failed = False
+            async for previews in self._preview_batches(current_keyword, category, config):
+                result, reviewed = await self._judge_thumbs(
+                    previews, eval_desc, req_count, config, judge_fn
+                )
+                if result.errored:
+                    return SearchOutcome(
+                        error=result.reason or "视觉模型评审失败，请稍后重试。",
+                        used_keyword=current_keyword,
+                    )
+                if not result.ranked_indices or result.confidence < config.vlm_min_confidence:
+                    last_miss = current_keyword, result, reviewed
+                    break
 
-            if not thumb_items:
-                break
-
-            is_confident_match = (
-                not vlm_res.errored
-                and bool(vlm_res.ranked_indices)
-                and vlm_res.confidence >= config.vlm_min_confidence
-            )
-            if is_confident_match:
                 selected = await self._download_ranked_originals(
-                    thumb_items,
-                    vlm_res.ranked_indices,
+                    reviewed,
+                    result.ranked_indices,
                     needed=req_count,
                     min_resolution=config.min_resolution,
                     max_send_bytes=config.max_send_size_bytes,
                 )
                 if selected:
                     outcome = SearchOutcome(
-                        images=selected,
-                        reason=vlm_res.reason,
+                        images=selected, reason=result.reason, used_keyword=current_keyword,
+                    )
+                    if cacheable:
+                        self._cache_put(cache_key, outcome)
+                    return outcome
+                # Try any remaining sources, never retry the rejected originals as fallbacks.
+                originals_failed = True
+            else:
+                if originals_failed:
+                    return SearchOutcome(
+                        error="已找到匹配图片，但原图下载失败或未通过画面、分辨率及体积校验。",
                         used_keyword=current_keyword,
                     )
-                    self._cache_put(cache_key, outcome)
-                    return outcome
+                if last_miss is None:
+                    return SearchOutcome(
+                        error="未找到可用的候选缩略图。", used_keyword=current_keyword,
+                    )
+                # No candidates after refining the query. Keep the previous round intact.
+                break
 
-            # Automatic second-round retry with VLM-refined keyword if available
-            refined = vlm_res.refined_keyword.strip()
-            if (
-                round_idx == 0
-                and max_rounds > 1
-                and refined
-                and refined.lower() != current_keyword.lower()
-            ):
-                logger.info(
-                    f"SouTuShenQi: 首轮匹配度不足 (confidence={vlm_res.confidence})，自动改词重试: [{current_keyword}] -> [{refined}]"
-                )
-                current_keyword = refined
-                continue
-            break
+            refined = result.refined_keyword.strip()
+            if round_idx + 1 >= max_rounds or not refined or refined.lower() == current_keyword.lower():
+                break
+            logger.info(f"SouTuShenQi: 自动改词重试: [{current_keyword}] -> [{refined}]")
+            current_keyword = refined
 
-        # No confident VLM match across rounds: prepare best available fallback candidate (for stash or direct send)
-        fallback_img: Optional[SelectedImage] = None
-        if last_thumbs:
-            fallback_order = list(last_vlm.ranked_indices) + [
-                i for i in range(min(len(last_thumbs), 4)) if i not in last_vlm.ranked_indices
-            ]
+        # Only a completed, low-confidence judgement may produce a user-visible fallback.
+        assert last_miss is not None
+        used_keyword, result, reviewed = last_miss
+        fallback_img = None
+        if keep_fallback or miss_strategy == "fallback":
             fallback_list = await self._download_ranked_originals(
-                last_thumbs,
-                fallback_order,
+                reviewed,
+                list(range(len(reviewed))),
                 needed=1,
                 min_resolution=config.min_resolution,
                 max_send_bytes=config.max_send_size_bytes,
@@ -506,24 +517,14 @@ class SearchPipeline:
             if fallback_list:
                 fallback_img = fallback_list[0]
 
-        if not last_thumbs:
-            return SearchOutcome(
-                error=last_vlm.reason or "未找到符合分辨率要求且可访问的图像资源。",
-                used_keyword=current_keyword,
-            )
-
         if miss_strategy == "fallback" and fallback_img is not None:
             return SearchOutcome(
-                images=[fallback_img],
-                is_fallback=True,
-                reason=last_vlm.reason,
-                used_keyword=current_keyword,
+                images=[fallback_img], is_fallback=True, reason=result.reason,
+                used_keyword=used_keyword,
             )
-
         return SearchOutcome(
-            images=[],
             discarded_no_match=True,
-            reason=last_vlm.reason or "候选图片与目标描述匹配度不足",
-            used_keyword=current_keyword,
+            reason=result.reason or "候选图片与目标描述匹配度不足",
+            used_keyword=used_keyword,
             fallback_candidate=fallback_img,
         )

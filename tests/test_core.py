@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
+import dataclasses
+import importlib
 import io
 import json
+import logging
 import sys
 import types
 import unittest
 from pathlib import Path
 from typing import List, Optional, Tuple
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image, ImageDraw
 
@@ -36,13 +39,17 @@ from astrbot_plugin_soutushenqi_pkg.image_ops import (  # noqa: E402
     hamming_distance,
     inspect_image_sync,
     is_similar_hash,
+    matches_preview_sync,
 )
 from astrbot_plugin_soutushenqi_pkg.models import (  # noqa: E402
     ImageCandidate,
     SearchConfig,
+    SearchOutcome,
+    SelectedImage,
     VLMSelectionResult,
 )
 from astrbot_plugin_soutushenqi_pkg.pipeline import SearchPipeline  # noqa: E402
+from astrbot_plugin_soutushenqi_pkg.sources import SourceRouter  # noqa: E402
 from astrbot_plugin_soutushenqi_pkg.sources.base import is_valid_image_url  # noqa: E402
 from astrbot_plugin_soutushenqi_pkg.vlm import parse_vlm_response  # noqa: E402
 
@@ -225,6 +232,8 @@ class CoreUnitTests(unittest.TestCase):
 
         async def fake_vlm(images, desc, total, titles, is_multi, need):
             round_counter["n"] += 1
+            self.assertIn("模糊词", desc)
+            self.assertIn("测试目标", desc)
             if round_counter["n"] == 1:
                 return VLMSelectionResult(
                     ranked_indices=[],
@@ -294,17 +303,7 @@ class CoreUnitTests(unittest.TestCase):
         self.assertIn("enable_soutushenqi_browser", data)
 
     def test_command_arg_parser(self):
-        # Extract parse_search_command_args without needing astrbot installed
-        import ast
-
-        src = (PLUGIN_ROOT / "main.py").read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        func_node = next(
-            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_search_command_args"
-        )
-        ns = {"re": __import__("re"), "Tuple": Tuple}
-        exec(compile(ast.Module(body=[func_node], type_ignores=[]), "main.py", "exec"), ns)
-        parse_fn = ns["parse_search_command_args"]
+        parse_fn = _load_plugin_entry().parse_search_command_args
 
         self.assertEqual(parse_fn("/搜图 布偶猫"), ("布偶猫", "", 1))
         self.assertEqual(parse_fn("/搜图 布偶猫 蓝眼 俯拍特写"), ("布偶猫", "蓝眼 俯拍特写", 1))
@@ -312,6 +311,289 @@ class CoreUnitTests(unittest.TestCase):
         self.assertEqual(parse_fn("/搜图 -n 3 初音未来 壁纸"), ("初音未来", "壁纸", 3))
         self.assertEqual(parse_fn("/搜图 歼35战斗机 x2"), ("歼35战斗机", "", 2))
         self.assertEqual(parse_fn("/搜图"), ("", "", 1))
+        for command in ("/搜图 -n 2", "/搜图 x2"):
+            self.assertEqual(parse_fn(command)[0], "")
+
+    def test_missing_or_invalid_confidence_cannot_pass(self):
+        for score in (None, True, "4", 3.5, 0, 6):
+            with self.subTest(score=score), self.assertRaises(ValueError):
+                parse_vlm_response(json.dumps({"ranked_indices": [1], "confidence": score}), 2)
+        for text in ('{"ranked_indices":[1]}', "ranked_indices: [1]", '{"best_index":1}'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_vlm_response(text, 2)
+
+    def test_delivery_limits_and_preview_consistency(self):
+        buf = io.BytesIO()
+        original = Image.effect_noise((2048, 2048), 80).convert("RGB")
+        original.save(buf, "JPEG", quality=95)
+        budget = 1024 * 1024
+        data = format_for_delivery_sync(buf.getvalue(), max_bytes=budget, min_resolution=800)
+        self.assertLessEqual(len(data), budget)
+        with Image.open(io.BytesIO(data)) as img:
+            self.assertGreaterEqual(min(img.size), 800)
+        self.assertFalse(format_for_delivery_sync(data, max_bytes=50, min_resolution=800))
+        self.assertTrue(matches_preview_sync(buf.getvalue(), data))
+        self.assertFalse(matches_preview_sync(data, _make_image_bytes(400, 400, (0, 0, 255))))
+
+
+class PipelineRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.first = ImageCandidate("hd1", "t1", title="first")
+        self.second = ImageCandidate("hd2", "t2", title="second")
+        self.router = FakeRouter({"cat": [self.first, self.second]})
+        self.downloader = FakeDownloader({
+            "t1": _make_image_bytes(360, 360, (10, 50, 200), pattern=1),
+            "hd1": _make_image_bytes(900, 900, (10, 50, 200), pattern=1),
+            "t2": _make_image_bytes(360, 360, (200, 50, 10), pattern=4),
+            "hd2": _make_image_bytes(900, 900, (200, 50, 10), pattern=4),
+        })
+        self.pipeline = SearchPipeline(router=self.router, downloader=self.downloader)
+        self.match = AsyncMock(return_value=VLMSelectionResult([0], 5))
+
+    async def search(self, **kwargs):
+        return await self.pipeline.search(
+            keyword="cat", description="blue eyes",
+            config=kwargs.pop("config", SearchConfig(batch_size=2)), **kwargs,
+        )
+
+    async def test_rejection_keeps_source_order_and_original_query_after_empty_retry(self):
+        second_ready = asyncio.Event()
+        download = self.downloader.fetch_bytes
+
+        async def reversed_download(url, **kwargs):
+            if url == "t1":
+                await second_ready.wait()
+            if url == "t2":
+                second_ready.set()
+            return await download(url, **kwargs)
+
+        self.downloader.fetch_bytes = reversed_download
+        reject = AsyncMock(return_value=VLMSelectionResult([1], 1, refined_keyword="new"))
+        outcome = await self.search(custom_vlm_judge=reject)
+        self.assertEqual(self.router.calls, ["cat", "new"])
+        self.assertEqual(outcome.used_keyword, "cat")
+        self.assertEqual(outcome.fallback_candidate.url, "hd1")
+        self.assertTrue(outcome.discarded_no_match)
+
+    async def test_automatic_explanation_discard_skips_originals(self):
+        reject = AsyncMock(return_value=VLMSelectionResult([], 1))
+        result = await self.search(custom_vlm_judge=reject, keep_fallback=False)
+        self.assertTrue(result.discarded_no_match)
+        self.assertIsNone(result.fallback_candidate)
+        self.assertCountEqual(self.downloader.requested, ["t1", "t2"])
+        direct = await self.search(custom_vlm_judge=reject, miss_strategy="fallback")
+        self.assertTrue(direct.is_fallback)
+        self.assertEqual(direct.images[0].url, "hd1")
+
+    async def test_no_model_or_wrong_provider_never_reuses_an_unverified_result(self):
+        missing = await self.search()
+        self.assertTrue(missing.error)
+        self.assertFalse(self.downloader.requested)
+        reply = types.SimpleNamespace(completion_text='{"ranked_indices":[1],"confidence":4}')
+        ctx = types.SimpleNamespace(llm_generate=AsyncMock(return_value=reply))
+        for provider in ("a", "a", "b"):
+            result = await self.search(vlm_context=ctx, vlm_provider_id=provider)
+            self.assertEqual(len(result.images), 1)
+        self.assertEqual(ctx.llm_generate.await_count, 2)
+        strict = SearchConfig(batch_size=2, vlm_min_confidence=5)
+        result = await self.search(vlm_context=ctx, vlm_provider_id="b", config=strict)
+        self.assertTrue(result.discarded_no_match)
+        self.assertEqual(ctx.llm_generate.await_count, 3)
+
+    async def test_auth_or_malformed_response_is_not_a_visual_rejection(self):
+        for failure in (RuntimeError("401 Unauthorized"), types.SimpleNamespace(completion_text='{"ranked_indices":[1]}')):
+            ctx = types.SimpleNamespace(llm_generate=AsyncMock())
+            if isinstance(failure, Exception):
+                ctx.llm_generate.side_effect = failure
+            else:
+                ctx.llm_generate.return_value = failure
+            with patch("asyncio.sleep", new_callable=AsyncMock), self.assertLogs(level="WARNING"):
+                result = await self.search(vlm_context=ctx, vlm_provider_id="a", miss_strategy="fallback")
+            self.assertTrue(result.error)
+            self.assertFalse(result.images)
+            self.assertFalse(result.discarded_no_match)
+            self.assertNotIn("hd1", self.downloader.requested)
+            self.assertEqual(ctx.llm_generate.await_count, 1 if isinstance(failure, Exception) else 3)
+
+    async def test_original_failure_respects_minimum_and_avoids_duplicate_download(self):
+        self.downloader.payloads["hd1"] = None
+        result = await self.search(custom_vlm_judge=self.match)
+        self.assertIn("原图", result.error)
+        self.assertFalse(result.images)
+        self.assertFalse(result.discarded_no_match)
+        self.assertEqual(self.downloader.requested.count("hd1"), 1)
+
+    async def test_placeholder_original_advances_to_next_rank(self):
+        self.downloader.payloads["hd1"] = _make_image_bytes(900, 900, (0, 255, 0))
+        judge = AsyncMock(return_value=VLMSelectionResult([0, 1], 5))
+        result = await self.search(custom_vlm_judge=judge)
+        self.assertEqual([image.url for image in result.images], ["hd2"])
+
+    async def test_full_batch_of_dead_urls_advances_to_next_source(self):
+        for use_vlm in (True, False):
+            router = SourceRouter()
+            router.bing.search = AsyncMock(return_value=[ImageCandidate(f"dead{i}") for i in range(12)])
+            router.so360.search = AsyncMock(return_value=[self.first])
+            self.pipeline.router = router
+            result = await self.search(use_vlm=use_vlm, custom_vlm_judge=self.match)
+            router.so360.search.assert_awaited_once()
+            self.assertEqual([image.url for image in result.images], ["hd1"])
+
+    async def test_another_host_can_supply_an_original_after_ranked_download_failure(self):
+        router = SourceRouter()
+        router.bing.search = AsyncMock(return_value=[self.first, self.second])
+        router.so360.search = AsyncMock(return_value=[ImageCandidate("mirror", "t1")])
+        self.pipeline.router = router
+        self.downloader.payloads["mirror"] = self.downloader.payloads.pop("hd1")
+        outcome = await self.search(custom_vlm_judge=self.match)
+        self.assertEqual(outcome.images[0].url, "mirror")
+        self.assertEqual(self.downloader.requested.count("hd1"), 1)
+        self.assertEqual(self.match.await_count, 2)
+
+    async def test_cancellation_does_not_launch_another_batch(self):
+        for use_vlm in (True, False):
+            started = asyncio.Event()
+            calls = []
+
+            async def blocked(url, **kwargs):
+                calls.append(url)
+                started.set()
+                await asyncio.Event().wait()
+
+            self.router.mapping["cat"] = [ImageCandidate(str(i)) for i in range(12)]
+            self.downloader.fetch_bytes = blocked
+            task = asyncio.create_task(self.search(use_vlm=use_vlm, custom_vlm_judge=self.match))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2)
+            self.assertLessEqual(len(calls), 6 if use_vlm else 4)
+            self.match.assert_not_awaited()
+
+
+def _load_plugin_entry():
+    """Load the real handlers without importing AstrBot or registering global tools."""
+    class Star:
+        def __init__(self, context):
+            self.context = context
+
+    class Tool:
+        @classmethod
+        def __class_getitem__(cls, item):
+            return cls
+
+    def decorator(*args):
+        return lambda func: func
+
+    def field(*, exclude=False, **kwargs):
+        return dataclasses.field(**kwargs)
+
+    components = types.SimpleNamespace(Image=types.SimpleNamespace(fromBytes=bytes))
+    api = types.SimpleNamespace(
+        logger=logging.getLogger("test_entry"), FunctionTool=Tool, ToolExecResult=str,
+        message_components=components,
+    )
+    filters = types.SimpleNamespace(command=decorator, on_llm_request=decorator)
+    modules = {
+        "astrbot": types.SimpleNamespace(api=api),
+        "astrbot.api": api,
+        "astrbot.api.message_components": components,
+        "astrbot.api.event": types.SimpleNamespace(AstrMessageEvent=object, filter=filters),
+        "astrbot.api.provider": types.SimpleNamespace(Provider=object, ProviderRequest=object),
+        "astrbot.api.star": types.SimpleNamespace(Context=object, Star=Star, register=decorator),
+        "astrbot.api.agents": types.SimpleNamespace(AstrAgentContext=object, ContextWrapper=object),
+        "pydantic": types.SimpleNamespace(Field=field),
+        "pydantic.dataclasses": dataclasses,
+    }
+    with patch.dict(sys.modules, modules):
+        return importlib.import_module(f"{PKG_NAME}.main")
+
+
+class EntryRegressionTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.entry = _load_plugin_entry()
+
+    def setUp(self):
+        self.context = types.SimpleNamespace(add_llm_tools=lambda *tools: None)
+        self.bot = self.entry.SouTuShenQiPlugin(self.context, {"enable_cmd_vlm_selection": False})
+
+        async def reject(keyword, **kwargs):
+            return SearchOutcome(
+                discarded_no_match=True, used_keyword=keyword,
+                fallback_candidate=SelectedImage(keyword, keyword.encode()),
+            )
+
+        self.bot.pipeline.search = AsyncMock(side_effect=reject)
+
+    def event(self, sender, keyword="cat"):
+        return types.SimpleNamespace(
+            unified_msg_origin="qq:GroupMessage:group",
+            get_sender_id=lambda: sender,
+            message_str=f"搜图 {keyword}",
+            plain_result=str,
+            chain_result=list,
+            send=AsyncMock(),
+            make_result=types.SimpleNamespace,
+        )
+
+    async def search(self, sender, keyword):
+        event = self.event(sender, keyword)
+        return [msg async for msg in self.bot.cmd_search_image(event)]
+
+    async def test_disabled_explanation_stops_before_status_and_search(self):
+        self.context.add_llm_tools = lambda *tools: setattr(self, "tools", tools)
+        bot = self.entry.SouTuShenQiPlugin(self.context, {
+            "enable_explanation_image": False, "notify_on_explanation": True,
+        })
+        bot.pipeline.search = AsyncMock()
+        event = self.event("A")
+        ctx = types.SimpleNamespace(context=types.SimpleNamespace(event=event))
+        self.assertNotIn("is_explanation", self.tools[0].parameters["properties"])
+        await self.tools[0].call(ctx, keyword="cat", is_explanation=True)
+        bot.pipeline.search.assert_not_awaited()
+        event.send.assert_not_awaited()
+
+    async def test_group_fallbacks_isolate_senders_and_ignore_explanations(self):
+        await self.search("A", "cat")
+        await self.search("B", "dog")
+        self.bot.config["enable_explanation_vlm_selection"] = False
+        await self.bot._execute_search_tool(
+            event=self.event("A"), keyword="whale", description="whale", is_explanation=True
+        )
+        self.assertFalse(self.bot.pipeline.search.await_args.kwargs["keep_fallback"])
+        result = [msg async for msg in self.bot.cmd_send_fallback(self.event("A"))]
+        self.assertEqual(result, [[b"cat"]])
+        event = self.event("B")
+        await self.bot._execute_fallback_tool(event)
+        self.assertEqual(event.send.await_args.args[0].chain, [b"dog"])
+        self.assertIsNone(self.bot._get_fallback(self.event("C")))
+        with patch.object(self.entry, "FALLBACK_CACHE_TTL", -1):
+            self.assertIsNone(self.bot._get_fallback(self.event("A")))
+
+    async def test_slow_request_cannot_overwrite_newer_search_or_restore_stale_image(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        reject = self.bot.pipeline.search.side_effect
+
+        async def respond(keyword, **kwargs):
+            if keyword == "old":
+                started.set()
+                await release.wait()
+            if keyword == "success":
+                return SearchOutcome(images=[SelectedImage("new", b"ok")])
+            return await reject(keyword)
+
+        self.bot.pipeline.search.side_effect = respond
+        slow = asyncio.create_task(self.search("A", "old"))
+        await asyncio.wait_for(started.wait(), 2)
+        await self.search("A", "new")
+        release.set()
+        await slow
+        self.assertEqual(self.bot._get_fallback(self.event("A"))[0], "new")
+        await self.search("A", "success")
+        self.assertIsNone(self.bot._get_fallback(self.event("A")))
+        self.assertFalse(self.bot._pending_searches)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
@@ -151,7 +151,9 @@ class SafeImageDownloader:
 
         async with self._semaphore:
             current_url = url
-            timeout = aiohttp.ClientTimeout(connect=connect_timeout, sock_read=read_timeout)
+            timeout = aiohttp.ClientTimeout(
+                total=connect_timeout + read_timeout, connect=connect_timeout, sock_read=read_timeout
+            )
 
             for _ in range(MAX_REDIRECTS + 1):
                 if not is_safe_url(current_url):

@@ -7,7 +7,7 @@ import json
 import random
 import re
 import textwrap
-from typing import Any, List, Optional
+from typing import Any, List
 
 from .models import VLMSelectionResult
 
@@ -51,79 +51,58 @@ def _extract_json_objects(text: str) -> List[str]:
     return results
 
 
-def parse_vlm_response(result_text: str, total_count: int) -> VLMSelectionResult:
-    """Parse structured JSON (or fallback regex) from VLM output into 0-based VLMSelectionResult."""
-    json_blocks = _extract_json_objects(result_text)
+def _parse_selection(data: dict, total_count: int) -> VLMSelectionResult:
+    ranked = data.get("ranked_indices")
+    if "ranked_indices" not in data:
+        # The old best_index=0 response explicitly meant no match.
+        best = data.get("best_index")
+        if type(best) is int and best == 0:
+            return VLMSelectionResult(reason=str(data.get("reason") or "")[:200])
+        ranked = [best]
 
-    for block in reversed(json_blocks):
+    confidence = data.get("confidence")
+    if type(confidence) is not int or not 1 <= confidence <= 5:
+        raise ValueError("VLM 未提供有效的 1~5 整数置信度。")
+    if not isinstance(ranked, list):
+        raise ValueError("VLM 排名必须是数组。")
+
+    indices = []
+    for num in ranked:
+        if type(num) is int and 1 <= num <= total_count and num - 1 not in indices:
+            indices.append(num - 1)
+    if ranked and not indices:
+        raise ValueError("VLM 排名中没有有效的图片编号。")
+    return VLMSelectionResult(
+        ranked_indices=indices,
+        confidence=confidence,
+        reason=str(data.get("reason") or "").strip()[:200],
+        refined_keyword=str(data.get("refined_keyword") or "").strip()[:80],
+    )
+
+
+def parse_vlm_response(result_text: str, total_count: int) -> VLMSelectionResult:
+    """Accept JSON or the compact unquoted form without inferring a score."""
+    for block in reversed(_extract_json_objects(result_text)):
         try:
             data = json.loads(block)
         except json.JSONDecodeError:
             continue
-        if not isinstance(data, dict):
-            continue
+        if "ranked_indices" in data or "best_index" in data:
+            return _parse_selection(data, total_count)
 
-        ranked_raw = data.get("ranked_indices")
-        best_raw = data.get("best_index")
-
-        if ranked_raw is None and best_raw is None:
-            continue
-
-        indices: List[int] = []
-        if isinstance(ranked_raw, list):
-            for val in ranked_raw:
-                try:
-                    num = int(val)
-                except (TypeError, ValueError):
-                    continue
-                if 1 <= num <= total_count and (num - 1) not in indices:
-                    indices.append(num - 1)
-        elif best_raw is not None:
-            try:
-                num = int(best_raw)
-                if 1 <= num <= total_count:
-                    indices.append(num - 1)
-            except (TypeError, ValueError):
-                pass
-
-        try:
-            confidence = max(0, min(int(data.get("confidence", 4 if indices else 0)), 5))
-        except (TypeError, ValueError):
-            confidence = 4 if indices else 0
-
-        reason = str(data.get("reason") or "").strip()[:200]
-        refined_keyword = str(data.get("refined_keyword") or "").strip()[:80]
-        return VLMSelectionResult(
-            ranked_indices=indices,
-            confidence=confidence,
-            reason=reason,
-            refined_keyword=refined_keyword,
-            errored=False,
-        )
-
-    # Regex fallback for malformed JSON
-    arr_match = re.search(r'"?ranked_indices"?\s*:\s*\[([^\]]*)\]', result_text, re.IGNORECASE)
-    if arr_match:
-        nums = [int(x) for x in re.findall(r"\d+", arr_match.group(1))]
-        indices = []
-        for num in nums:
-            if 1 <= num <= total_count and (num - 1) not in indices:
-                indices.append(num - 1)
-        conf_match = re.search(r'"?confidence"?\s*:\s*(\d+)', result_text, re.IGNORECASE)
-        conf = max(0, min(int(conf_match.group(1)), 5)) if conf_match else (3 if indices else 0)
-        return VLMSelectionResult(ranked_indices=indices, confidence=conf, errored=False)
-
-    best_matches = list(
-        re.finditer(r'(?:"|\')?best_index(?:"|\')?\s*:\s*(\d+)', result_text, re.IGNORECASE)
+    compact = re.fullmatch(
+        r'\s*"?ranked_indices"?\s*:\s*(\[[^\]]*\])\s*,\s*"?confidence"?\s*:\s*([1-5])\s*',
+        result_text,
+        re.IGNORECASE,
     )
-    if best_matches:
-        num = int(best_matches[-1].group(1))
-        if num == 0:
-            return VLMSelectionResult(ranked_indices=[], confidence=0, errored=False)
-        if 1 <= num <= total_count:
-            return VLMSelectionResult(ranked_indices=[num - 1], confidence=3, errored=False)
-
-    raise ValueError("VLM 输出未包含有效的 ranked_indices 或 best_index JSON 结构。")
+    if compact:
+        return _parse_selection(
+            {"ranked_indices": json.loads(compact[1]), "confidence": int(compact[2])},
+            total_count,
+        )
+    if re.fullmatch(r"""\s*["']?best_index["']?\s*:\s*0\s*""", result_text):
+        return VLMSelectionResult()
+    raise ValueError("VLM 输出未包含有效的图片排名和置信度。")
 
 
 def _build_vlm_prompt(
@@ -135,7 +114,7 @@ def _build_vlm_prompt(
     requested_count: int,
 ) -> str:
     safe_desc = description[:300].replace("```", "").replace("\n", " ").strip()
-    top_k = max(3, min(requested_count + 2, total_count))
+    top_k = min(requested_count + 2, total_count)
 
     title_lines = []
     for idx, title in enumerate(titles[:total_count], start=1):
@@ -210,11 +189,11 @@ async def judge_candidates_with_vlm(
 ) -> VLMSelectionResult:
     """Invoke the configured VLM via AstrBot's modern llm_generate (or Provider.text_chat fallback)."""
     if total_count <= 0 or not image_bytes_list:
-        return VLMSelectionResult(ranked_indices=[], confidence=0, errored=True)
+        return VLMSelectionResult(errored=True, reason="没有可用的评审图片。")
 
     image_refs = _to_base64_refs(image_bytes_list)
     if not image_refs:
-        return VLMSelectionResult(ranked_indices=[], confidence=0, errored=True)
+        return VLMSelectionResult(errored=True, reason="候选图片编码失败。")
 
     prompt = _build_vlm_prompt(
         description=description,
@@ -226,6 +205,7 @@ async def judge_candidates_with_vlm(
 
     retries = 3
     max_backoff = 10.0
+    failure = "视觉模型调用失败，请检查模型配置或稍后重试。"
 
     for attempt in range(retries):
         try:
@@ -238,22 +218,25 @@ async def judge_candidates_with_vlm(
             elif provider is not None:
                 response = await provider.text_chat(prompt=prompt, image_urls=image_refs)
             else:
-                return VLMSelectionResult(ranked_indices=[], confidence=0, errored=True)
+                return VLMSelectionResult(errored=True, reason="视觉模型不可用，请检查模型配置。")
 
             result_text = _extract_response_text(response)
-            if not result_text:
-                raise ValueError("VLM 返回空文本内容。")
-
-            return parse_vlm_response(result_text, total_count)
+            try:
+                return parse_vlm_response(result_text, total_count)
+            except ValueError as exc:
+                failure = "视觉模型返回的排名或置信度无效，请稍后重试。"
+                logger.warning(f"VLM 评审格式异常 (第 {attempt + 1}/{retries} 次): {exc}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            failure = "视觉模型调用失败，请检查模型配置或稍后重试。"
             err_lower = str(exc).lower()
             if any(k in err_lower for k in ("api key", "unauthorized", "blocked", "safety", "quota", "401", "403")):
                 logger.error(f"VLM 拒绝服务或鉴权失败，停止重试: {exc}")
+                failure = "视觉模型拒绝了请求，请检查访问权限、密钥或额度。"
                 break
             logger.warning(f"VLM 评审异常 (第 {attempt + 1}/{retries} 次): {exc}")
-            if attempt < retries - 1:
-                await asyncio.sleep(min(2**attempt, max_backoff) + random.uniform(0, 0.8))
+        if attempt < retries - 1:
+            await asyncio.sleep(min(2**attempt, max_backoff) + random.uniform(0, 0.8))
 
-    return VLMSelectionResult(ranked_indices=[], confidence=0, errored=True)
+    return VLMSelectionResult(errored=True, reason=failure)
