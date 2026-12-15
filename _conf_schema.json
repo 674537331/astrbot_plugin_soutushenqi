@@ -1,38 +1,90 @@
 {
   "enable_cmd_vlm_selection": {
     "type": "bool",
-    "description": "【指令搜图】(/搜图) 是否启用大模型淘汰比对",
+    "description": "【指令搜图】(/搜图) 是否启用 VLM 视觉优选",
     "default": true
   },
   "enable_nl_search_vlm_selection": {
     "type": "bool",
-    "description": "【自然语言搜图】(如“帮我搜张图”) 是否启用大模型淘汰比对",
+    "description": "【自然语言搜图】(如“帮我搜张图”) 是否启用 VLM 视觉优选",
     "default": true
   },
   "enable_explanation_image": {
     "type": "bool",
-    "description": "【解释附图】是否启用功能（解答明确实体时自动配图）",
+    "description": "【解释附图】是否启用功能（科普明确实体时自动配图）",
     "default": true
   },
   "enable_explanation_vlm_selection": {
     "type": "bool",
-    "description": "【解释附图】是否启用大模型淘汰比对（默认关闭以提升解答速度）",
-    "default": false
+    "description": "【解释附图】是否启用 VLM 视觉优选（v3 已升级缩略图选图，开启耗时低且可大幅减少配错图）",
+    "default": true
   },
   "vlm_provider_id": {
     "type": "string",
-    "description": "用于图片比对的Provider ID。留空则降级为当前Provider。",
+    "description": "用于图片比对的 VLM Provider ID。留空则使用当前会话的默认 Provider。",
     "default": "",
     "_special": "select_provider"
   },
+  "vlm_input_mode": {
+    "type": "string",
+    "description": "VLM 看图模式：collage（九宫格留白拼图，省 Token 兼容性最好）或 multi_image（多图直传，细节更清晰）。",
+    "default": "collage",
+    "options": [
+      "collage",
+      "multi_image"
+    ]
+  },
+  "vlm_min_confidence": {
+    "type": "int",
+    "description": "VLM 最低采纳置信度（1~5，推荐 3）。低于该分数视为不匹配。",
+    "default": 3
+  },
+  "enable_vlm_retry": {
+    "type": "bool",
+    "description": "首轮未找到足够匹配的图片时，是否使用 VLM 建议的优化关键词自动重搜 1 轮。",
+    "default": true
+  },
+  "search_miss_strategy": {
+    "type": "string",
+    "description": "【主动搜图】VLM 判定无匹配图片时的策略：discard（严格抛弃不发错图，保留首图备选可追问发送）或 fallback（直接兜底发首图）。",
+    "default": "discard",
+    "options": [
+      "discard",
+      "fallback"
+    ]
+  },
+  "explanation_miss_strategy": {
+    "type": "string",
+    "description": "【解释附图】VLM 判定无匹配图片时的策略：discard（宁缺毋滥直接放弃配图，推荐）或 fallback（兜底发首图）。",
+    "default": "discard",
+    "options": [
+      "discard",
+      "fallback"
+    ]
+  },
+  "notify_on_explanation": {
+    "type": "bool",
+    "description": "【解释附图】检索前是否发送“正在检索配图”过渡提示（默认关闭以避免群聊刷屏）。",
+    "default": false
+  },
   "batch_size": {
     "type": "int",
-    "description": "单批次抓取及拼图的候选图片数量（建议 4-9，最大限制为 16）。数量越大图片质量越高，但处理时间会变长。",
+    "description": "单批次送交 VLM 筛选的候选缩略图数量（2~16，推荐 9）。",
     "default": 9
   },
   "min_resolution": {
     "type": "int",
-    "description": "候选图最小宽高阈值，低于该分辨率的图片会被过滤丢弃（建议 400-800）。",
+    "description": "最终下发原图的最小宽高阈值（像素，建议 400~800）。",
     "default": 500
+  },
+  "max_send_size_mb": {
+    "type": "int",
+    "description": "单张发送图片的最大体积上限（MB，1~15，默认 4）。超限自动等比压缩避免平台超时。",
+    "default": 4
+  },
+  "enable_soutushenqi_browser": {
+    "type": "bool",
+    "description": "【可选旧图源】是否启用 Playwright 抓取 soutushenqi.com 作为附加图源（需手动安装 playwright 与 chromium，默认关闭）。",
+    "default": false
   }
 }
