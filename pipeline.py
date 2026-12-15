@@ -122,10 +122,14 @@ class SearchPipeline:
         min_resolution: int,
         max_send_bytes: int,
         seen_hashes: Optional[List[int]] = None,
+        collected: Optional[List[SelectedImage]] = None,
     ) -> List[SelectedImage]:
         """Concurrently download & validate full-res images; cancel remaining tasks immediately once full."""
         loop = asyncio.get_running_loop()
-        selected: List[SelectedImage] = []
+        # Publish each completed image immediately so a deadline cannot discard
+        # the earlier successes of a still-running batch.
+        selected = collected if collected is not None else []
+        target = len(selected) + needed
         if seen_hashes is None:
             seen_hashes = []
 
@@ -141,8 +145,8 @@ class SearchPipeline:
             return cand, raw, dhash
 
         pool = list(candidates)
-        while pool and len(selected) < needed:
-            rem = needed - len(selected)
+        while pool and len(selected) < target:
+            rem = target - len(selected)
             batch_len = min(len(pool), max(rem * 3, 4))
             batch = pool[:batch_len]
             pool = pool[batch_len:]
@@ -150,7 +154,7 @@ class SearchPipeline:
             tasks = [asyncio.create_task(_worker(c)) for c in batch]
             try:
                 for coro in asyncio.as_completed(tasks):
-                    if len(selected) >= needed:
+                    if len(selected) >= target:
                         break
                     try:
                         res = await coro
@@ -168,7 +172,7 @@ class SearchPipeline:
                         continue
                     seen_hashes.append(dhash)
                     selected.append(image)
-                    if len(selected) >= needed:
+                    if len(selected) >= target:
                         break
             finally:
                 for t in tasks:
@@ -269,15 +273,17 @@ class SearchPipeline:
         min_resolution: int,
         max_send_bytes: int,
         seen_hashes: Optional[List[int]] = None,
+        collected: Optional[List[SelectedImage]] = None,
     ) -> List[SelectedImage]:
         """Stage 2: Download full-resolution originals for VLM-ranked candidates with automatic failover."""
         loop = asyncio.get_running_loop()
-        selected: List[SelectedImage] = []
+        selected = collected if collected is not None else []
+        target = len(selected) + needed
         if seen_hashes is None:
             seen_hashes = []
 
         for idx in ranked_indices:
-            if len(selected) >= needed:
+            if len(selected) >= target:
                 break
             if not (0 <= idx < len(thumb_items)):
                 continue
@@ -447,8 +453,9 @@ class SearchPipeline:
                         min_resolution=config.min_resolution,
                         max_send_bytes=config.max_send_size_bytes,
                         seen_hashes=seen_hashes,
+                        collected=images,
                     )
-                    images.extend(await (asyncio.wait_for(dl_coro, timeout=rem) if rem is not None else dl_coro))
+                    await asyncio.wait_for(dl_coro, timeout=rem)
             except asyncio.TimeoutError:
                 fast_timed_out = True
             finally:
@@ -500,7 +507,6 @@ class SearchPipeline:
             collected: List[SelectedImage] = []
             collected_hashes: List[int] = []
             last_reason = ""
-            had_provider_error = False
             timed_out = False
 
             batch_iter = self._preview_batches(current_keyword, category, config).__aiter__()
@@ -521,7 +527,9 @@ class SearchPipeline:
                         # Skip previews visually identical to images already accepted in an earlier batch.
                         filtered_previews: List[Tuple[ImageCandidate, bytes]] = []
                         for cand, raw in previews:
-                            ok_p, _, _, p_hash = await asyncio.to_thread(inspect_image_sync, raw, 1, 0)
+                            ok_p, _, _, p_hash = await asyncio.wait_for(
+                                asyncio.to_thread(inspect_image_sync, raw, 1, 0), timeout=_remaining()
+                            )
                             if ok_p and is_similar_hash(p_hash, collected_hashes, max_distance=5):
                                 continue
                             filtered_previews.append((cand, raw))
@@ -540,7 +548,6 @@ class SearchPipeline:
                         asyncio.wait_for(judge_coro, timeout=rem) if rem is not None else judge_coro
                     )
                     if result.errored:
-                        had_provider_error = True
                         if collected:
                             # Return already-approved images without caching a degraded partial result.
                             return SearchOutcome(
@@ -557,6 +564,9 @@ class SearchPipeline:
                         last_miss = current_keyword, result, reviewed
                         break
 
+                    # A positive decision supersedes a previous query's rejection.
+                    # Only an empty retry may reuse that earlier fallback.
+                    last_miss = None
                     rem = _remaining()
                     if rem is not None and rem <= 0:
                         raise asyncio.TimeoutError
@@ -567,27 +577,23 @@ class SearchPipeline:
                         min_resolution=config.min_resolution,
                         max_send_bytes=config.max_send_size_bytes,
                         seen_hashes=collected_hashes,
+                        collected=collected,
                     )
-                    selected = await (
-                        asyncio.wait_for(dl_coro, timeout=rem) if rem is not None else dl_coro
-                    )
-                    if selected:
-                        collected.extend(selected)
+                    before = len(collected)
+                    await asyncio.wait_for(dl_coro, timeout=rem)
+                    if len(collected) > before:
                         if result.reason:
                             last_reason = result.reason
                         if len(collected) >= req_count:
                             outcome = SearchOutcome(
                                 images=collected, reason=last_reason, used_keyword=current_keyword,
                             )
-                            if cacheable and not had_provider_error:
+                            if cacheable:
                                 self._cache_put(cache_key, outcome)
                             return outcome
                         continue
                     # Try any remaining sources, never retry the rejected originals as fallbacks.
                     originals_failed = True
-                else:
-                    # Only reached via `break` (low-confidence miss with collected == []).
-                    pass
             except asyncio.TimeoutError:
                 timed_out = True
             finally:
@@ -606,12 +612,9 @@ class SearchPipeline:
                 return SearchOutcome(error="检索超时，请稍后重试。", used_keyword=current_keyword)
 
             if collected:
-                outcome = SearchOutcome(
+                return SearchOutcome(
                     images=collected, reason=last_reason, used_keyword=current_keyword,
                 )
-                if cacheable and not had_provider_error and len(collected) >= req_count:
-                    self._cache_put(cache_key, outcome)
-                return outcome
 
             if last_miss is None:
                 if originals_failed:
@@ -638,13 +641,20 @@ class SearchPipeline:
         used_keyword, result, reviewed = last_miss
         fallback_img = None
         if keep_fallback or miss_strategy == "fallback":
-            fallback_list = await self._download_ranked_originals(
-                reviewed,
-                list(range(len(reviewed))),
-                needed=1,
-                min_resolution=config.min_resolution,
-                max_send_bytes=config.max_send_size_bytes,
-            )
+            try:
+                fallback_list = await asyncio.wait_for(
+                    self._download_ranked_originals(
+                        reviewed,
+                        list(range(len(reviewed))),
+                        needed=1,
+                        min_resolution=config.min_resolution,
+                        max_send_bytes=config.max_send_size_bytes,
+                    ),
+                    timeout=_remaining(),
+                )
+            except asyncio.TimeoutError:
+                # Optional fallback work must not replace a completed judgement.
+                fallback_list = []
             if fallback_list:
                 fallback_img = fallback_list[0]
 

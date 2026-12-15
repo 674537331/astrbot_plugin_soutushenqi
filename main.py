@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple, TypeVar
 
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
@@ -15,7 +15,8 @@ from astrbot.api.star import Context, Star, register
 from .models import SearchConfig, SearchOutcome, SelectedImage
 from .pipeline import SearchPipeline
 
-PLUGIN_VERSION = "v3.0.7"
+PLUGIN_VERSION = "v3.0.8"
+T = TypeVar("T")
 FALLBACK_CACHE_TTL = 300.0
 SEARCH_TIMEOUT_SECONDS = 90
 FallbackKey = Tuple[str, str]
@@ -70,8 +71,30 @@ class SouTuShenQiPlugin(Star):
         self.pipeline = SearchPipeline()
         self._fallback_cache: Dict[FallbackKey, Tuple[float, str, SelectedImage]] = {}
         self._pending_searches: Dict[FallbackKey, object] = {}
+        self._stopping = False
+        self._active_tasks: set[asyncio.Task] = set()
+
+    async def _run_owned(self, operation: Callable[[], Coroutine[Any, Any, T]]) -> T:
+        """Track only plugin work so shutdown never cancels an AstrBot worker directly."""
+        if self._stopping:
+            raise asyncio.CancelledError
+        task = asyncio.create_task(operation())
+        self._active_tasks.add(task)
+        try:
+            result = await task
+            if self._stopping:
+                raise asyncio.CancelledError
+            return result
+        finally:
+            self._active_tasks.discard(task)
 
     async def terminate(self):
+        self._stopping = True
+        tasks = self._active_tasks - {asyncio.current_task()}
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._pending_searches.clear()
         await self.pipeline.close()
         self._fallback_cache.clear()
@@ -145,6 +168,8 @@ class SouTuShenQiPlugin(Star):
         miss_strategy: str,
         is_explanation: bool = False,
     ) -> SearchOutcome:
+        if self._stopping:
+            raise asyncio.CancelledError
         cfg = self._get_search_config()
         key = None if is_explanation else self._session_key(event)
         token = object()
@@ -177,9 +202,8 @@ class SouTuShenQiPlugin(Star):
             )
 
         try:
-            outcome = await asyncio.wait_for(
-                _execute_search(),
-                timeout=SEARCH_TIMEOUT_SECONDS,
+            outcome = await self._run_owned(
+                lambda: asyncio.wait_for(_execute_search(), timeout=SEARCH_TIMEOUT_SECONDS)
             )
             if outcome.discarded_no_match and outcome.fallback_candidate is not None:
                 # Only the newest explicit search by this sender can publish a fallback.
@@ -197,6 +221,8 @@ class SouTuShenQiPlugin(Star):
     @filter.command("搜图")
     async def cmd_search_image(self, event: AstrMessageEvent):
         """主动搜图指令：/搜图 关键词 [描述] 或 /搜图 关键词 | 描述 [-n 1~4]"""
+        if self._stopping:
+            return
         try:
             raw_msg = getattr(event, "message_str", "") or ""
             keyword, description, count = parse_search_command_args(raw_msg)
@@ -225,7 +251,7 @@ class SouTuShenQiPlugin(Star):
             if outcome.images:
                 chain = [Comp.Image.fromBytes(img.data) for img in outcome.images]
                 yield event.chain_result(chain)
-                if outcome.is_fallback and use_vlm:
+                if not self._stopping and outcome.is_fallback and use_vlm:
                     yield event.plain_result(
                         "（注：本次未找到完全贴合细节的图片，已兜底下发最接近的候选图。可换更具体的关键词重试~）"
                     )
@@ -246,13 +272,15 @@ class SouTuShenQiPlugin(Star):
     @filter.command("搜图备选")
     async def cmd_send_fallback(self, event: AstrMessageEvent):
         """发送上一次因匹配度不足而未下发的备选首图。"""
+        if self._stopping:
+            return
         cached = self._get_fallback(event)
         if not cached:
             yield event.plain_result("当前会话暂无可用的搜图备选缓存（可能已过期或尚未触发过未匹配搜图）。")
             return
         keyword, img = cached
         yield event.chain_result([Comp.Image.fromBytes(img.data)])
-        if img.title:
+        if not self._stopping and img.title:
             yield event.plain_result(f"以上为【{keyword}】的备选首图（来源：{img.source} | {img.title}）")
 
     @filter.llm_tool(name="search_image_tool")
@@ -332,7 +360,7 @@ class SouTuShenQiPlugin(Star):
                         if is_explanation
                         else f"🔍 正在搜寻【{keyword}】的高清图片，请稍候..."
                     )
-                    await event.send(event.make_result().message(tip))
+                    await self._run_owned(lambda: event.send(event.make_result().message(tip)))
                 except Exception as exc:
                     logger.debug(f"发送状态提示异常: {exc}")
 
@@ -350,7 +378,7 @@ class SouTuShenQiPlugin(Star):
             if outcome.images:
                 res = event.make_result()
                 res.chain = [Comp.Image.fromBytes(img.data) for img in outcome.images]
-                await event.send(res)
+                await self._run_owned(lambda: event.send(res))
 
                 if outcome.is_fallback and use_vlm:
                     return (
@@ -385,7 +413,7 @@ class SouTuShenQiPlugin(Star):
         keyword, img = cached
         res = event.make_result()
         res.chain = [Comp.Image.fromBytes(img.data)]
-        await event.send(res)
+        await self._run_owned(lambda: event.send(res))
         return f"已发送【{keyword}】的备选首图（来源：{img.source}）。"
 
     @filter.on_llm_request()

@@ -1,6 +1,6 @@
 # AstrBot 搜图神器插件 (astrbot_plugin_soutushenqi)
 
-🎨 **v3.0.7** 默认无需浏览器，支持多图源检索、VLM 视觉筛选和百科自动配图。
+🎨 **v3.0.8** 默认无需浏览器，支持多图源检索、VLM 视觉筛选和百科自动配图。
 
 > **从 v2 升级**　AstrBot 会保留已有的配置。旧版默认关闭「解释附图」的 VLM 视觉优选。希望百科配图也遵守置信度门槛时，请在插件配置中打开 `enable_explanation_vlm_selection`，并确认所选模型支持图片输入。
 
@@ -13,6 +13,15 @@
 ---
 
 ## 🚀 v3.0 重大升级亮点
+
+### v3.0.8 修复
+
+* 改词命中后，如果原图下载或校验失败，插件会报告原图错误，不会再发出或暂存上一轮被否决的图片。
+* 同批多图下载超时会返回已经通过校验的图片。未凑齐的结果不写入查询缓存，备选图下载也受总时限约束。
+* 透明图比对会保留主体轮廓。送审、比对和重新编码图片时会按 EXIF 方向显示。
+* 插件卸载时会停止在途搜索和发图任务，再关闭网络会话、清理缓存。
+
+### 核心功能
 
 * **⚡ 彻底去 Playwright 化（默认零浏览器依赖）**：
   * 依赖精简至仅 `aiohttp + Pillow`，秒级安装、极低内存、Docker / ARM / 低配 VPS 全环境友好；
@@ -125,7 +134,7 @@ astrbot_plugin_soutushenqi/
 │   └── soutushenqi.py  # 可选旧版 Playwright 图源（懒加载、拦截静态资源、早停）
 ├── tests/
 │   └── test_core.py    # 单元测试套件
-├── metadata.yaml       # 插件元数据 (v3.0.7)
+├── metadata.yaml       # 插件元数据 (v3.0.8)
 ├── _conf_schema.json   # AstrBot 可视化配置 Schema
 └── requirements.txt    # 轻量依赖列表 (aiohttp, Pillow)
 ```

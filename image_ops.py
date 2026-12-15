@@ -134,9 +134,17 @@ def _has_visible_content(img: Image.Image, min_opaque_ratio: float = 0.02) -> bo
     return _frame_has_visible_content(img, min_opaque_ratio=min_opaque_ratio)
 
 
+def _display_frame(img: Image.Image) -> Image.Image:
+    """Use the orientation seen by viewers before comparing or re-encoding pixels."""
+    frame = _select_representative_frame(img)
+    if frame.getexif().get(274, 1) in range(2, 9):
+        return ImageOps.exif_transpose(frame)
+    return frame
+
+
 def _composite_for_display(img: Image.Image) -> Image.Image:
     """Composite a transparent image onto whichever matte (white or dark slate) preserves highest contrast."""
-    rep = _select_representative_frame(img)
+    rep = _display_frame(img)
     if not _has_alpha_channel(rep):
         return rep.convert("RGB")
 
@@ -290,11 +298,19 @@ def matches_preview_sync(original: bytes, preview: bytes) -> bool:
         with Image.open(io.BytesIO(original)) as full, Image.open(io.BytesIO(preview)) as thumb:
             if not _has_visible_content(full):
                 return False
-            full_rep = _select_representative_frame(full)
-            thumb_rep = _select_representative_frame(thumb)
+            full_rep = _display_frame(full)
+            thumb_rep = _display_frame(thumb)
             full_rep.thumbnail((256, 256))
             thumb_rep.thumbnail((256, 256))
-            ref_variants = _flatten_rgb_variants(thumb_rep)
+            if _has_alpha_channel(full_rep) and _has_alpha_channel(thumb_rep):
+                # Pick a visible matte for each image. A white silhouette on
+                # white would otherwise match any other white silhouette.
+                full_variants = [_composite_for_display(full_rep)]
+                ref_variants = [_composite_for_display(thumb_rep)]
+            else:
+                # A JPEG preview may already be flattened on either background.
+                full_variants = _flatten_rgb_variants(full_rep)
+                ref_variants = _flatten_rgb_variants(thumb_rep)
             ref_data = [
                 (
                     v.resize((24, 24)),
@@ -305,7 +321,7 @@ def matches_preview_sync(original: bytes, preview: bytes) -> bool:
             ]
             # Compare RGB, contrast variance, and dHash structure so blank/solid placeholders
             # cannot slip through against a mostly-white preview containing a small subject.
-            for rgb in _flatten_rgb_variants(full_rep):
+            for rgb in full_variants:
                 for view in (rgb, ImageOps.fit(rgb, thumb_rep.size)):
                     sample = view.resize((24, 24))
                     sample_std = sum(ImageStat.Stat(sample).stddev) / 3
@@ -351,7 +367,7 @@ def format_for_delivery_sync(
 
             # For transparent images, try preserving RGBA PNG first (resized if needed) before JPEG fallback.
             if _has_alpha_channel(img):
-                rgba = _select_representative_frame(img).convert("RGBA")
+                rgba = _display_frame(img).convert("RGBA")
                 scale = max(max_edge / max(rgba.size), min_resolution / min(rgba.size))
                 if scale < 1:
                     size = tuple(round(edge * scale) for edge in rgba.size)
@@ -362,7 +378,7 @@ def format_for_delivery_sync(
                     return png_buf.getvalue()
                 work = _composite_for_display(rgba)
             else:
-                work = _select_representative_frame(img).convert("RGB")
+                work = _display_frame(img).convert("RGB")
 
             # Preserve the configured minimum even for very wide or tall images.
             scale = max(max_edge / max(work.size), min_resolution / min(work.size))

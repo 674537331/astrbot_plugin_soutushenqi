@@ -419,6 +419,41 @@ class CoreUnitTests(unittest.TestCase):
         )
         self.assertTrue(inspect_image_sync(late_buf.getvalue(), min_resolution=500)[0])
 
+    def test_transparent_preview_requires_matching_silhouette(self):
+        def icon(left, color, size):
+            im = Image.new("RGBA", (size, size))
+            x = 0 if left else 3 * size // 5
+            ImageDraw.Draw(im).rectangle((x, 0, x + 2 * size // 5, size - 1), fill=color)
+            buf = io.BytesIO()
+            im.save(buf, "PNG")
+            return buf.getvalue()
+
+        for color in ("black", "white", (28, 32, 38, 255)):
+            preview = icon(True, color, 200)
+            self.assertTrue(matches_preview_sync(icon(True, color, 600), preview))
+            self.assertFalse(matches_preview_sync(icon(False, color, 600), preview))
+
+    def test_exif_orientation_survives_vlm_and_delivery_encoding(self):
+        from astrbot_plugin_soutushenqi_pkg.image_ops import prepare_thumb_for_vlm_sync
+
+        im = Image.new("RGB", (600, 900), "white")
+        ImageDraw.Draw(im).rectangle((0, 0, 299, 449), fill="red")
+        for tag, size, point in [(3, (400, 600), (350, 550)), (6, (600, 400), (550, 50)),
+                                 (8, (600, 400), (50, 350))]:
+            with self.subTest(orientation=tag):
+                exif = im.getexif()
+                exif[274] = tag
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", exif=exif)
+                data = buf.getvalue()
+                preview = prepare_thumb_for_vlm_sync(data, max_edge=600)
+                self.assertTrue(matches_preview_sync(data, preview))
+                for payload in (preview, format_for_delivery_sync(data, max_edge=600)):
+                    with Image.open(io.BytesIO(payload)) as rendered:
+                        self.assertEqual(rendered.size, size)
+                        self.assertLess(rendered.getpixel(point)[1], 30)
+                        self.assertEqual(rendered.getexif().get(274, 1), 1)
+
     def test_static_compliance_no_core_logging_or_pydantic(self):
         py_files = [
             *PLUGIN_ROOT.glob("*.py"),
@@ -502,6 +537,59 @@ class PipelineRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.used_keyword, "cat")
         self.assertEqual(outcome.fallback_candidate.url, "hd1")
         self.assertTrue(outcome.discarded_no_match)
+
+    async def test_refined_match_with_failed_original_never_revives_old_miss(self):
+        self.router.mapping = {"cat": [self.first], "new": [self.second]}
+        self.downloader.payloads["hd2"] = b"broken"
+        for strategy in ("discard", "fallback"):
+            judge = AsyncMock(side_effect=[
+                VLMSelectionResult([], 1, refined_keyword="new"),
+                VLMSelectionResult([0], 5),
+            ])
+            result = await self.search(custom_vlm_judge=judge, miss_strategy=strategy)
+            self.assertIn("原图", result.error)
+            self.assertEqual(result.used_keyword, "new")
+            self.assertFalse(result.images or result.fallback_candidate or result.discarded_no_match)
+            self.assertNotIn("hd1", self.downloader.requested)
+
+    async def test_same_batch_deadline_preserves_completed_images(self):
+        download = self.downloader.fetch_bytes
+
+        async def slow_second(url, **kwargs):
+            if url == "hd2":
+                await asyncio.Event().wait()
+            return await download(url, **kwargs)
+
+        self.downloader.fetch_bytes = slow_second
+        for vision in (False, True):
+            with self.subTest(vision=vision):
+                result = await self.search(
+                    use_vlm=vision, count=2, total_timeout=0.75,
+                    custom_vlm_judge=AsyncMock(return_value=VLMSelectionResult([0, 1], 5)),
+                )
+                self.assertEqual([im.url for im in result.images], ["hd1"])
+                self.assertFalse(self.pipeline._query_cache)
+
+    async def test_optional_fallback_respects_search_deadline(self):
+        download = self.downloader.fetch_bytes
+        cancelled = asyncio.Event()
+
+        async def stall_original(url, **kwargs):
+            if url == "hd1":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            return await download(url, **kwargs)
+
+        self.downloader.fetch_bytes = stall_original
+        result = await asyncio.wait_for(self.search(
+            total_timeout=0.5, miss_strategy="fallback",
+            custom_vlm_judge=AsyncMock(return_value=VLMSelectionResult([], 1)),
+        ), 2)
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(result.discarded_no_match)
+        self.assertFalse(result.images or result.fallback_candidate)
 
     async def test_automatic_explanation_discard_skips_originals(self):
         reject = AsyncMock(return_value=VLMSelectionResult([], 1))
@@ -857,6 +945,40 @@ class EntryRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def search(self, sender, keyword):
         event = self.event(sender, keyword)
         return [msg async for msg in self.bot.cmd_search_image(event)]
+
+    async def test_terminate_cancels_search_and_blocks_late_delivery(self):
+        started = asyncio.Event()
+
+        async def stall(**kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.bot.pipeline.search.side_effect = stall
+        task = asyncio.create_task(self.search("A", "cat"))
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(self.bot.terminate(), 2)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.bot._pending_searches or self.bot._fallback_cache)
+        self.assertEqual(await self.search("B", "cat"), [])
+        self.bot.pipeline.search.assert_awaited_once()
+
+    async def test_terminate_cancels_pending_fallback_send(self):
+        await self.search("A", "cat")
+        event = self.event("A")
+        started = asyncio.Event()
+
+        async def stall_send(result):
+            started.set()
+            await asyncio.Event().wait()
+
+        event.send.side_effect = stall_send
+        task = asyncio.create_task(self.bot.tool_send_fallback(event))
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(self.bot.terminate(), 2)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.bot._fallback_cache)
 
     async def test_disabled_explanation_stops_before_status_and_search(self):
         bot = self.entry.SouTuShenQiPlugin(self.context, {
