@@ -5,7 +5,7 @@ import io
 import math
 from typing import List, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
 
 TILE_SIZE = 448
 GRID_GAP = 8
@@ -165,15 +165,41 @@ def prepare_thumb_for_vlm_sync(raw: bytes, max_edge: int = 768) -> Optional[byte
         return None
 
 
+def matches_preview_sync(original: bytes, preview: bytes) -> bool:
+    """Reject obvious placeholder images while allowing resized and center-cropped previews."""
+    if original is preview:
+        return True
+    try:
+        with Image.open(io.BytesIO(original)) as full, Image.open(io.BytesIO(preview)) as thumb:
+            full.thumbnail((256, 256))
+            thumb.thumbnail((256, 256))
+            rgb = full.convert("RGB")
+            reference = thumb.convert("RGB").resize((24, 24))
+            # Downsampling suppresses JPEG artifacts. Compare RGB as well as structure
+            # because different solid-color images can have identical dHashes.
+            for view in (rgb, ImageOps.fit(rgb, thumb.size)):
+                sample = view.resize(reference.size)
+                diff = ImageChops.difference(sample, reference)
+                if sum(ImageStat.Stat(diff).mean) / 3 <= 40:
+                    return True
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return False
+    return False
+
+
 def format_for_delivery_sync(
     img_bytes: bytes,
     *,
     max_bytes: int = 4 * 1024 * 1024,
     max_edge: int = MAX_SEND_EDGE,
+    min_resolution: int = 1,
 ) -> bytes:
-    """Ensure image is in a chat-friendly format and size, while preserving animated GIFs."""
+    """Return an empty payload when size and resolution cannot both be satisfied."""
+    min_resolution = max(1, min_resolution)
     try:
         with Image.open(io.BytesIO(img_bytes)) as img:
+            if min(img.size) < min_resolution or max_bytes <= 0:
+                return b""
             fmt = (img.format or "").upper()
             is_animated = bool(getattr(img, "is_animated", False))
 
@@ -193,17 +219,23 @@ def format_for_delivery_sync(
             else:
                 work = img.convert("RGB")
 
-            if max(work.size) > max_edge:
-                work.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            # Preserve the configured minimum even for very wide or tall images.
+            scale = max(max_edge / max(work.size), min_resolution / min(work.size))
+            if scale < 1:
+                size = tuple(round(edge * scale) for edge in work.size)
+                work = work.resize(size, Image.Resampling.LANCZOS)
 
-            for quality in (OUTPUT_JPEG_QUALITY, 80, 70):
-                buf = io.BytesIO()
-                work.save(buf, format="JPEG", quality=quality, optimize=True)
-                data = buf.getvalue()
-                if len(data) <= max_bytes or quality == 70:
-                    return data
-            return img_bytes
-    except UnidentifiedImageError:
-        return img_bytes
+            while True:
+                for quality in (OUTPUT_JPEG_QUALITY, 80, 70):
+                    buf = io.BytesIO()
+                    work.save(buf, format="JPEG", quality=quality, optimize=True)
+                    if buf.tell() <= max_bytes:
+                        return buf.getvalue()
+                if min(work.size) <= min_resolution:
+                    return b""
+                factor = min(0.9, math.sqrt(max_bytes / buf.tell()))
+                factor = max(factor, min_resolution / min(work.size))
+                size = tuple(max(min_resolution, int(edge * factor)) for edge in work.size)
+                work = work.resize(size, Image.Resampling.LANCZOS)
     except Exception:
-        return img_bytes
+        return b""

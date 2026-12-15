@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-from typing import List, Set
+import asyncio
+from typing import AsyncIterator, List, Set
 
 import aiohttp
 
@@ -59,30 +60,48 @@ class SourceRouter:
         min_resolution: int = 0,
         enable_soutushenqi_browser: bool = False,
     ) -> List[ImageCandidate]:
+        """Collect up to limit candidates for callers that only need URLs."""
+        merged = []
+        async for batch in self.iter_candidate_batches(
+            session, keyword, limit, category=category, min_resolution=min_resolution,
+            enable_soutushenqi_browser=enable_soutushenqi_browser,
+        ):
+            merged.extend(batch[:limit - len(merged)])
+            if len(merged) >= limit:
+                break
+        return merged
+
+    async def iter_candidate_batches(
+        self,
+        session: aiohttp.ClientSession,
+        keyword: str,
+        limit: int,
+        *,
+        category: str = "general",
+        min_resolution: int = 0,
+        enable_soutushenqi_browser: bool = False,
+    ) -> AsyncIterator[List[ImageCandidate]]:
+        """Query the next source only when earlier downloads left a gap."""
+        if limit <= 0:
+            return
         chain = self._select_chain(
             category=category,
             enable_soutushenqi_browser=enable_soutushenqi_browser,
         )
-        merged: List[ImageCandidate] = []
         seen_urls: Set[str] = set()
-        seen_hashes: Set[str] = set()
 
         for source in chain:
-            remaining = limit - len(merged)
-            if remaining <= 0:
-                break
             try:
-                batch = await source.search(
-                    session,
-                    keyword,
-                    limit=remaining,
-                    min_resolution=min_resolution,
+                batch = await asyncio.wait_for(
+                    source.search(session, keyword, limit=limit, min_resolution=min_resolution),
+                    timeout=35 if source is self.soutushenqi else 15,
                 )
             except Exception as exc:
                 logger.debug(f"Image source [{source.name}] error: {exc}")
                 continue
 
-            added = 0
+            fresh: List[ImageCandidate] = []
+            seen_hashes: Set[str] = set()
             for item in batch:
                 if item.full_url in seen_urls:
                     continue
@@ -91,16 +110,13 @@ class SourceRouter:
                 seen_urls.add(item.full_url)
                 if item.source_hash:
                     seen_hashes.add(item.source_hash)
-                merged.append(item)
-                added += 1
-                if len(merged) >= limit:
+                fresh.append(item)
+                if len(fresh) >= limit:
                     break
 
-            logger.info(
-                f"SouTuShenQi: 图源 [{source.name}] 返回 {added} 条候选 (累计 {len(merged)}/{limit})"
-            )
-
-        return merged[:limit]
+            logger.info(f"SouTuShenQi: 图源 [{source.name}] 返回 {len(fresh)} 条新候选")
+            if fresh:
+                yield fresh
 
     async def close(self) -> None:
         await self.soutushenqi.close()

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from typing import Callable, Dict, List, Optional, Tuple
@@ -23,11 +24,13 @@ except ImportError:
     from astrbot.core.agent.tool import FunctionTool, ToolExecResult
     from astrbot.core.astr_agent_context import AstrAgentContext
 
-from .models import SearchConfig, SelectedImage
+from .models import SearchConfig, SearchOutcome, SelectedImage
 from .pipeline import SearchPipeline
 
-PLUGIN_VERSION = "v3.0.0"
+PLUGIN_VERSION = "v3.0.1"
 FALLBACK_CACHE_TTL = 300.0
+SEARCH_TIMEOUT_SECONDS = 90
+FallbackKey = Tuple[str, str]
 
 
 def parse_search_command_args(raw_message: str) -> Tuple[str, str, int]:
@@ -48,6 +51,9 @@ def parse_search_command_args(raw_message: str) -> Tuple[str, str, int]:
         if m_suffix:
             count = int(m_suffix.group(1))
             text = text[: m_suffix.start()].strip()
+
+    if not text:
+        return "", "", count
 
     if "|" in text:
         kw, desc = text.split("|", 1)
@@ -108,7 +114,7 @@ class SearchImageFunctionTool(FunctionTool[AstrAgentContext]):
     async def call(self, ctx: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
         keyword = str(kwargs.get("keyword") or "").strip()
         description = str(kwargs.get("description") or keyword).strip()
-        is_explanation = bool(kwargs.get("is_explanation", False))
+        is_explanation = str(kwargs.get("is_explanation", False)).lower() in ("true", "1")
         category = str(kwargs.get("category") or ("wiki" if is_explanation else "general")).strip()
         try:
             count = max(1, min(int(kwargs.get("count", 1)), 4))
@@ -164,9 +170,13 @@ class SouTuShenQiPlugin(Star):
         super().__init__(context)
         self.config = config or {}
         self.pipeline = SearchPipeline()
-        self._fallback_cache: Dict[str, Tuple[float, str, SelectedImage]] = {}
+        self._fallback_cache: Dict[FallbackKey, Tuple[float, str, SelectedImage]] = {}
+        self._pending_searches: Dict[FallbackKey, object] = {}
 
         search_tool = SearchImageFunctionTool()
+        if not self.config.get("enable_explanation_image", True):
+            search_tool.description = "仅在用户明确要求搜图、找图或看图时调用，可发送 1~4 张图片。"
+            search_tool.parameters["properties"].pop("is_explanation")
         search_tool.plugin_callback = self._execute_search_tool
 
         fallback_tool = SendFallbackImageTool()
@@ -183,6 +193,7 @@ class SouTuShenQiPlugin(Star):
             tool_mgr.func_list.extend([search_tool, fallback_tool])
 
     async def terminate(self):
+        self._pending_searches.clear()
         await self.pipeline.close()
         self._fallback_cache.clear()
         logger.info("SouTuShenQi v3 插件资源回收完成。")
@@ -190,26 +201,31 @@ class SouTuShenQiPlugin(Star):
     def _get_search_config(self) -> SearchConfig:
         return SearchConfig.from_dict(self.config)
 
-    def _session_key(self, event: AstrMessageEvent) -> str:
-        return str(getattr(event, "unified_msg_origin", None) or "global")
+    def _session_key(self, event: AstrMessageEvent) -> Optional[FallbackKey]:
+        origin = getattr(event, "unified_msg_origin", None)
+        sender = event.get_sender_id()
+        if not origin or not sender:
+            return None
+        return str(origin), str(sender)
 
-    def _stash_fallback(self, event: AstrMessageEvent, keyword: str, img: Optional[SelectedImage]) -> None:
-        if img is None:
-            return
+    def _stash_fallback(self, key: FallbackKey, keyword: str, img: SelectedImage) -> None:
         now = time.monotonic()
         # Evict expired entries lazily
         expired = [k for k, (ts, _, _) in self._fallback_cache.items() if now - ts > FALLBACK_CACHE_TTL]
         for k in expired:
             self._fallback_cache.pop(k, None)
-        self._fallback_cache[self._session_key(event)] = (now, keyword, img)
+        self._fallback_cache[key] = (now, keyword, img)
 
-    def _pop_fallback(self, event: AstrMessageEvent) -> Optional[Tuple[str, SelectedImage]]:
-        entry = self._fallback_cache.get(self._session_key(event))
+    def _get_fallback(self, event: AstrMessageEvent) -> Optional[Tuple[str, SelectedImage]]:
+        key = self._session_key(event)
+        if key is None:
+            return None
+        entry = self._fallback_cache.get(key)
         if not entry:
             return None
         ts, keyword, img = entry
         if time.monotonic() - ts > FALLBACK_CACHE_TTL:
-            self._fallback_cache.pop(self._session_key(event), None)
+            self._fallback_cache.pop(key, None)
             return None
         return keyword, img
 
@@ -222,7 +238,11 @@ class SouTuShenQiPlugin(Star):
 
         umo = getattr(event, "unified_msg_origin", None)
         if umo:
-            curr_id = await self.context.get_current_chat_provider_id(umo)
+            try:
+                curr_id = await self.context.get_current_chat_provider_id(umo)
+            except Exception as exc:
+                logger.warning(f"无法获取当前会话的视觉模型: {exc}")
+                return "", None
             if curr_id:
                 provider = self.context.get_provider_by_id(curr_id)
                 if provider:
@@ -240,27 +260,47 @@ class SouTuShenQiPlugin(Star):
         category: str,
         use_vlm: bool,
         miss_strategy: str,
-    ):
+        is_explanation: bool = False,
+    ) -> SearchOutcome:
         cfg = self._get_search_config()
-        provider_id, provider = ("", None)
-        if use_vlm:
-            provider_id, provider = await self._resolve_vlm(event)
+        key = None if is_explanation else self._session_key(event)
+        token = object()
+        if key is not None:
+            self._fallback_cache.pop(key, None)
+            self._pending_searches[key] = token
 
-        outcome = await self.pipeline.search(
-            keyword=keyword,
-            description=description,
-            category=category,
-            count=count,
-            use_vlm=use_vlm,
-            miss_strategy=miss_strategy,
-            config=cfg,
-            vlm_context=self.context,
-            vlm_provider_id=provider_id,
-            vlm_provider=provider,
-        )
-        if outcome.discarded_no_match and outcome.fallback_candidate is not None:
-            self._stash_fallback(event, outcome.used_keyword or keyword, outcome.fallback_candidate)
-        return outcome
+        try:
+            provider_id, provider = ("", None)
+            if use_vlm:
+                provider_id, provider = await self._resolve_vlm(event)
+            outcome = await asyncio.wait_for(
+                self.pipeline.search(
+                    keyword=keyword,
+                    description=description,
+                    category=category,
+                    count=count,
+                    use_vlm=use_vlm,
+                    miss_strategy=miss_strategy,
+                    config=cfg,
+                    vlm_context=self.context,
+                    vlm_provider_id=provider_id,
+                    vlm_provider=provider,
+                    keep_fallback=key is not None,
+                ),
+                timeout=SEARCH_TIMEOUT_SECONDS,
+            )
+            if outcome.discarded_no_match and outcome.fallback_candidate is not None:
+                # Only the newest explicit search by this sender can publish a fallback.
+                if key is not None and self._pending_searches.get(key) is token:
+                    self._stash_fallback(key, outcome.used_keyword or keyword, outcome.fallback_candidate)
+                else:
+                    outcome.fallback_candidate = None
+            return outcome
+        except asyncio.TimeoutError:
+            return SearchOutcome(error="检索超时，请稍后重试。", used_keyword=keyword)
+        finally:
+            if key is not None and self._pending_searches.get(key) is token:
+                self._pending_searches.pop(key)
 
     @filter.command("搜图")
     async def cmd_search_image(self, event: AstrMessageEvent):
@@ -314,7 +354,7 @@ class SouTuShenQiPlugin(Star):
     @filter.command("搜图备选")
     async def cmd_send_fallback(self, event: AstrMessageEvent):
         """发送上一次因匹配度不足而未下发的备选首图。"""
-        cached = self._pop_fallback(event)
+        cached = self._get_fallback(event)
         if not cached:
             yield event.plain_result("当前会话暂无可用的搜图备选缓存（可能已过期或尚未触发过未匹配搜图）。")
             return
@@ -336,7 +376,9 @@ class SouTuShenQiPlugin(Star):
         try:
             cfg = self._get_search_config()
             if is_explanation:
-                use_vlm = bool(self.config.get("enable_explanation_vlm_selection", False))
+                if not self.config.get("enable_explanation_image", True):
+                    return "已关闭百科自动配图，请直接使用文字回答。"
+                use_vlm = bool(self.config.get("enable_explanation_vlm_selection", True))
                 miss_strategy = cfg.explanation_miss_strategy
                 should_notify = cfg.notify_on_explanation
             else:
@@ -363,6 +405,7 @@ class SouTuShenQiPlugin(Star):
                 category=category,
                 use_vlm=use_vlm,
                 miss_strategy=miss_strategy,
+                is_explanation=is_explanation,
             )
 
             if outcome.images:
@@ -397,7 +440,7 @@ class SouTuShenQiPlugin(Star):
             return f"搜图执行异常：{exc}"
 
     async def _execute_fallback_tool(self, event: AstrMessageEvent) -> str:
-        cached = self._pop_fallback(event)
+        cached = self._get_fallback(event)
         if not cached:
             return "当前会话没有缓存的备选首图（可能已超过 5 分钟有效期），请重新调用 search_image_tool 搜索。"
         keyword, img = cached
