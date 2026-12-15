@@ -86,26 +86,35 @@ def _frame_has_visible_content(frame: Image.Image, min_opaque_ratio: float = 0.0
 
 
 def _select_representative_frame(img: Image.Image) -> Image.Image:
-    """Return a visible frame copy for animated images, avoiding transparent/blank intro frames."""
+    """Return a visible frame copy for animated images, spanning start-to-end and preferring longer-held frames."""
     n_frames = int(getattr(img, "n_frames", 1) or 1)
     if not getattr(img, "is_animated", False) or n_frames <= 1:
         return img
 
     sample_limit = min(n_frames, 8)
-    step = max(1, n_frames // sample_limit)
-    indices = list(range(0, n_frames, step))[:sample_limit]
-    if 1 not in indices and n_frames > 1:
-        indices.insert(1, 1)
+    if sample_limit == n_frames:
+        indices = list(range(n_frames))
+    else:
+        indices = []
+        for i in range(sample_limit):
+            idx = round(i * (n_frames - 1) / (sample_limit - 1))
+            if idx not in indices:
+                indices.append(idx)
 
     fallback_copy: Optional[Image.Image] = None
+    best_visible: Optional[Image.Image] = None
+    best_duration = -1
     try:
         for idx in indices:
             img.seek(idx)
+            duration = int(img.info.get("duration") or 0)
             frame = img.copy()
             if fallback_copy is None:
                 fallback_copy = frame
             if _frame_has_visible_content(frame):
-                return frame
+                if best_visible is None or duration > best_duration:
+                    best_visible = frame
+                    best_duration = duration
     except Exception:
         pass
     finally:
@@ -113,7 +122,7 @@ def _select_representative_frame(img: Image.Image) -> Image.Image:
             img.seek(0)
         except Exception:
             pass
-    return fallback_copy or img
+    return best_visible or fallback_copy or img
 
 
 def _has_visible_content(img: Image.Image, min_opaque_ratio: float = 0.02) -> bool:

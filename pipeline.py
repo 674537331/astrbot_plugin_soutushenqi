@@ -387,8 +387,16 @@ class SearchPipeline:
         vlm_provider: Any = None,
         custom_vlm_judge: Optional[VLMJudgeFn] = None,
         keep_fallback: bool = True,
+        total_timeout: Optional[float] = None,
     ) -> SearchOutcome:
         """Execute end-to-end search with optional VLM selection, retry, failover, and caching."""
+        deadline = (time.monotonic() + total_timeout) if total_timeout is not None else None
+
+        def _remaining() -> Optional[float]:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
         clean_keyword = keyword.strip()
         details = description.strip() if description else ""
         eval_desc = clean_keyword
@@ -412,29 +420,54 @@ class SearchPipeline:
                 return cached
 
         if not use_vlm:
-            images = []
-            seen_hashes = []
-            async for candidates in self._candidate_batches(
+            images: List[SelectedImage] = []
+            seen_hashes: List[int] = []
+            fast_timed_out = False
+            cand_iter = self._candidate_batches(
                 clean_keyword, category, max(req_count * 6, 12), config
-            ):
-                images.extend(await self._stream_download_valid_originals(
-                    candidates,
-                    needed=req_count - len(images),
-                    min_resolution=config.min_resolution,
-                    max_send_bytes=config.max_send_size_bytes,
-                    seen_hashes=seen_hashes,
-                ))
-                if len(images) >= req_count:
-                    break
+            ).__aiter__()
+            try:
+                while len(images) < req_count:
+                    rem = _remaining()
+                    if rem is not None and rem <= 0:
+                        raise asyncio.TimeoutError
+                    try:
+                        next_cands = cand_iter.__anext__()
+                        candidates = await (
+                            asyncio.wait_for(next_cands, timeout=rem) if rem is not None else next_cands
+                        )
+                    except StopAsyncIteration:
+                        break
+                    rem = _remaining()
+                    if rem is not None and rem <= 0:
+                        raise asyncio.TimeoutError
+                    dl_coro = self._stream_download_valid_originals(
+                        candidates,
+                        needed=req_count - len(images),
+                        min_resolution=config.min_resolution,
+                        max_send_bytes=config.max_send_size_bytes,
+                        seen_hashes=seen_hashes,
+                    )
+                    images.extend(await (asyncio.wait_for(dl_coro, timeout=rem) if rem is not None else dl_coro))
+            except asyncio.TimeoutError:
+                fast_timed_out = True
+            finally:
+                aclose = getattr(cand_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
             if not images:
                 return SearchOutcome(
-                    error="未找到符合分辨率和体积要求且可下载的图片。",
+                    error="检索超时，请稍后重试。" if fast_timed_out else "未找到符合分辨率和体积要求且可下载的图片。",
                     used_keyword=clean_keyword,
                 )
 
             outcome = SearchOutcome(images=images, used_keyword=clean_keyword)
-            self._cache_put(cache_key, outcome)
+            if not fast_timed_out and len(images) >= req_count:
+                self._cache_put(cache_key, outcome)
             return outcome
 
         async def _default_judge(
@@ -467,90 +500,130 @@ class SearchPipeline:
             collected: List[SelectedImage] = []
             collected_hashes: List[int] = []
             last_reason = ""
+            had_provider_error = False
+            timed_out = False
 
-            async for previews in self._preview_batches(current_keyword, category, config):
-                if collected_hashes:
-                    # Skip previews visually identical to images already accepted in an earlier batch.
-                    filtered_previews: List[Tuple[ImageCandidate, bytes]] = []
-                    for cand, raw in previews:
-                        ok_p, _, _, p_hash = await asyncio.to_thread(inspect_image_sync, raw, 1, 0)
-                        if ok_p and is_similar_hash(p_hash, collected_hashes, max_distance=5):
+            batch_iter = self._preview_batches(current_keyword, category, config).__aiter__()
+            try:
+                while True:
+                    rem = _remaining()
+                    if rem is not None and rem <= 0:
+                        raise asyncio.TimeoutError
+                    try:
+                        next_batch = batch_iter.__anext__()
+                        previews = await (
+                            asyncio.wait_for(next_batch, timeout=rem) if rem is not None else next_batch
+                        )
+                    except StopAsyncIteration:
+                        break
+
+                    if collected_hashes:
+                        # Skip previews visually identical to images already accepted in an earlier batch.
+                        filtered_previews: List[Tuple[ImageCandidate, bytes]] = []
+                        for cand, raw in previews:
+                            ok_p, _, _, p_hash = await asyncio.to_thread(inspect_image_sync, raw, 1, 0)
+                            if ok_p and is_similar_hash(p_hash, collected_hashes, max_distance=5):
+                                continue
+                            filtered_previews.append((cand, raw))
+                        if not filtered_previews:
                             continue
-                        filtered_previews.append((cand, raw))
-                    if not filtered_previews:
-                        continue
-                    previews = filtered_previews
+                        previews = filtered_previews
 
-                remaining_needed = req_count - len(collected)
-                result, reviewed = await self._judge_thumbs(
-                    previews, eval_desc, remaining_needed, config, judge_fn
-                )
-                if result.errored:
-                    if collected:
-                        outcome = SearchOutcome(
-                            images=collected, reason=last_reason, used_keyword=current_keyword,
-                        )
-                        if cacheable:
-                            self._cache_put(cache_key, outcome)
-                        return outcome
-                    return SearchOutcome(
-                        error=result.reason or "视觉模型评审失败，请稍后重试。",
-                        used_keyword=current_keyword,
+                    remaining_needed = req_count - len(collected)
+                    rem = _remaining()
+                    if rem is not None and rem <= 0:
+                        raise asyncio.TimeoutError
+                    judge_coro = self._judge_thumbs(
+                        previews, eval_desc, remaining_needed, config, judge_fn
                     )
-                if not result.ranked_indices or result.confidence < config.vlm_min_confidence:
-                    if collected:
-                        outcome = SearchOutcome(
-                            images=collected, reason=last_reason, used_keyword=current_keyword,
+                    result, reviewed = await (
+                        asyncio.wait_for(judge_coro, timeout=rem) if rem is not None else judge_coro
+                    )
+                    if result.errored:
+                        had_provider_error = True
+                        if collected:
+                            # Return already-approved images without caching a degraded partial result.
+                            return SearchOutcome(
+                                images=collected, reason=last_reason, used_keyword=current_keyword,
+                            )
+                        return SearchOutcome(
+                            error=result.reason or "视觉模型评审失败，请稍后重试。",
+                            used_keyword=current_keyword,
                         )
-                        if cacheable:
-                            self._cache_put(cache_key, outcome)
-                        return outcome
-                    last_miss = current_keyword, result, reviewed
-                    break
+                    if not result.ranked_indices or result.confidence < config.vlm_min_confidence:
+                        if collected:
+                            # Keep searching remaining sources to top up; never accept low-confidence candidates.
+                            continue
+                        last_miss = current_keyword, result, reviewed
+                        break
 
-                selected = await self._download_ranked_originals(
-                    reviewed,
-                    result.ranked_indices,
-                    needed=remaining_needed,
-                    min_resolution=config.min_resolution,
-                    max_send_bytes=config.max_send_size_bytes,
-                    seen_hashes=collected_hashes,
-                )
-                if selected:
-                    collected.extend(selected)
-                    if result.reason:
-                        last_reason = result.reason
-                    if len(collected) >= req_count:
-                        outcome = SearchOutcome(
-                            images=collected, reason=last_reason, used_keyword=current_keyword,
-                        )
-                        if cacheable:
-                            self._cache_put(cache_key, outcome)
-                        return outcome
-                    continue
-                # Try any remaining sources, never retry the rejected originals as fallbacks.
-                originals_failed = True
-            else:
+                    rem = _remaining()
+                    if rem is not None and rem <= 0:
+                        raise asyncio.TimeoutError
+                    dl_coro = self._download_ranked_originals(
+                        reviewed,
+                        result.ranked_indices,
+                        needed=remaining_needed,
+                        min_resolution=config.min_resolution,
+                        max_send_bytes=config.max_send_size_bytes,
+                        seen_hashes=collected_hashes,
+                    )
+                    selected = await (
+                        asyncio.wait_for(dl_coro, timeout=rem) if rem is not None else dl_coro
+                    )
+                    if selected:
+                        collected.extend(selected)
+                        if result.reason:
+                            last_reason = result.reason
+                        if len(collected) >= req_count:
+                            outcome = SearchOutcome(
+                                images=collected, reason=last_reason, used_keyword=current_keyword,
+                            )
+                            if cacheable and not had_provider_error:
+                                self._cache_put(cache_key, outcome)
+                            return outcome
+                        continue
+                    # Try any remaining sources, never retry the rejected originals as fallbacks.
+                    originals_failed = True
+                else:
+                    # Only reached via `break` (low-confidence miss with collected == []).
+                    pass
+            except asyncio.TimeoutError:
+                timed_out = True
+            finally:
+                aclose = getattr(batch_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+
+            if timed_out:
                 if collected:
-                    outcome = SearchOutcome(
+                    return SearchOutcome(
                         images=collected, reason=last_reason, used_keyword=current_keyword,
                     )
-                    if cacheable:
-                        self._cache_put(cache_key, outcome)
-                    return outcome
+                return SearchOutcome(error="检索超时，请稍后重试。", used_keyword=current_keyword)
+
+            if collected:
+                outcome = SearchOutcome(
+                    images=collected, reason=last_reason, used_keyword=current_keyword,
+                )
+                if cacheable and not had_provider_error and len(collected) >= req_count:
+                    self._cache_put(cache_key, outcome)
+                return outcome
+
+            if last_miss is None:
                 if originals_failed:
                     return SearchOutcome(
                         error="已找到匹配图片，但原图下载失败或未通过画面、分辨率及体积校验。",
                         used_keyword=current_keyword,
                     )
-                if last_miss is None:
-                    return SearchOutcome(
-                        error="未找到可用的候选缩略图。", used_keyword=current_keyword,
-                    )
-                # No candidates after refining the query. Keep the previous round intact.
-                break
+                return SearchOutcome(
+                    error="未找到可用的候选缩略图。", used_keyword=current_keyword,
+                )
 
-            refined = result.refined_keyword.strip()
+            refined = last_miss[1].refined_keyword.strip()
             if round_idx + 1 >= max_rounds or not refined or refined.lower() == current_keyword.lower():
                 break
             logger.info(f"SouTuShenQi: 自动改词重试: [{current_keyword}] -> [{refined}]")

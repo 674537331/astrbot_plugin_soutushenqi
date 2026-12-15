@@ -1,6 +1,6 @@
 # AstrBot 搜图神器插件 (astrbot_plugin_soutushenqi)
 
-🎨 **v3.0.6** 默认无需浏览器，支持多图源检索、VLM 视觉筛选和百科自动配图。
+🎨 **v3.0.7** 默认无需浏览器，支持多图源检索、VLM 视觉筛选和百科自动配图。
 
 > **从 v2 升级**　AstrBot 会保留已有的配置。旧版默认关闭「解释附图」的 VLM 视觉优选。希望百科配图也遵守置信度门槛时，请在插件配置中打开 `enable_explanation_vlm_selection`，并确认所选模型支持图片输入。
 
@@ -125,7 +125,7 @@ astrbot_plugin_soutushenqi/
 │   └── soutushenqi.py  # 可选旧版 Playwright 图源（懒加载、拦截静态资源、早停）
 ├── tests/
 │   └── test_core.py    # 单元测试套件
-├── metadata.yaml       # 插件元数据 (v3.0.6)
+├── metadata.yaml       # 插件元数据 (v3.0.7)
 ├── _conf_schema.json   # AstrBot 可视化配置 Schema
 └── requirements.txt    # 轻量依赖列表 (aiohttp, Pillow)
 ```

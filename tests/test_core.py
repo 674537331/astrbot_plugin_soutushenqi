@@ -410,6 +410,15 @@ class CoreUnitTests(unittest.TestCase):
         f0.save(g_buf, format="GIF", save_all=True, append_images=[f1], duration=[50, 950], loop=0)
         self.assertTrue(inspect_image_sync(g_buf.getvalue(), min_resolution=500)[0])
 
+        # 9-frame GIF where first 8 frames are solid grey and frame 9 holds visible subject must pass.
+        frames = [Image.new("RGB", (520, 520), (i * 8,) * 3) for i in range(9)]
+        ImageDraw.Draw(frames[-1]).ellipse((100, 100, 420, 420), fill="red")
+        late_buf = io.BytesIO()
+        frames[0].save(
+            late_buf, format="GIF", save_all=True, append_images=frames[1:], duration=[30] * 8 + [2000], loop=0
+        )
+        self.assertTrue(inspect_image_sync(late_buf.getvalue(), min_resolution=500)[0])
+
     def test_static_compliance_no_core_logging_or_pydantic(self):
         py_files = [
             *PLUGIN_ROOT.glob("*.py"),
@@ -720,6 +729,70 @@ class PipelineRegressionTests(unittest.IsolatedAsyncioTestCase):
         for source in (router.wikimedia, router.wallhaven, router.so360, router.bing):
             with self.subTest(source=source.name), self.assertRaises(SourceRequestError):
                 await source.search(session, "cat", 1)
+
+    async def test_partial_timeout_partial_cache_and_rejected_middle_batch(self):
+        # 1. Middle batch rejected with low confidence -> third source still reviewed to top up count=2.
+        r1 = SourceRouter()
+        r1.bing.search = AsyncMock(return_value=[ImageCandidate("a"), ImageCandidate("b")])
+        r1.so360.search = AsyncMock(return_value=[ImageCandidate("c"), ImageCandidate("d")])
+        r1.wikimedia.search = AsyncMock(return_value=[ImageCandidate("e")])
+        p1 = SearchPipeline(
+            router=r1,
+            downloader=FakeDownloader({
+                "a": _make_image_bytes(640, 640, (30, 50, 90), pattern=3),
+                "b": _make_image_bytes(640, 640, (30, 50, 90), pattern=4),
+                "c": _make_image_bytes(640, 640, (30, 50, 90), pattern=1),
+                "d": _make_image_bytes(640, 640, (30, 50, 90), pattern=4),
+                "e": _make_image_bytes(640, 640, (30, 50, 90), pattern=2),
+            }),
+        )
+        res_mid = await p1.search(
+            keyword="cat",
+            description="",
+            category="wiki",
+            count=2,
+            use_vlm=True,
+            config=SearchConfig(batch_size=2),
+            custom_vlm_judge=AsyncMock(
+                side_effect=[
+                    VLMSelectionResult([0], 5),
+                    VLMSelectionResult([], 1),
+                    VLMSelectionResult([0], 5),
+                ]
+            ),
+        )
+        self.assertEqual([im.url for im in res_mid.images], ["a", "e"])
+
+        # 2. Provider failure during top-up must preserve first image WITHOUT caching incomplete result.
+        ok_resp = types.SimpleNamespace(completion_text='{"confidence":5,"ranked_indices":[1]}')
+        ctx = types.SimpleNamespace(
+            llm_generate=AsyncMock(side_effect=[ok_resp, RuntimeError("quota"), ok_resp, ok_resp])
+        )
+        p2 = SearchPipeline(router=r1, downloader=p1.downloader)
+        first = await p2.search(
+            keyword="cat", description="", count=2, use_vlm=True,
+            config=SearchConfig(batch_size=2), vlm_context=ctx, vlm_provider_id="vision",
+        )
+        self.assertEqual([im.url for im in first.images], ["a"])
+        second = await p2.search(
+            keyword="cat", description="", count=2, use_vlm=True,
+            config=SearchConfig(batch_size=2), vlm_context=ctx, vlm_provider_id="vision",
+        )
+        self.assertEqual([im.url for im in second.images], ["a", "c"])
+
+        # 3. Timeout during top-up returns already-approved image instead of discarding it.
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(5)
+
+        r1.so360.search = slow
+        p3 = SearchPipeline(router=r1, downloader=p1.downloader)
+        res_to = await p3.search(
+            keyword="cat", description="", count=2, use_vlm=True,
+            config=SearchConfig(batch_size=2),
+            custom_vlm_judge=AsyncMock(return_value=VLMSelectionResult([0], 5)),
+            total_timeout=0.3,
+        )
+        self.assertEqual([im.url for im in res_to.images], ["a"])
 
 
 def _load_plugin_entry():

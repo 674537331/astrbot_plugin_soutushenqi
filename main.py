@@ -15,7 +15,7 @@ from astrbot.api.star import Context, Star, register
 from .models import SearchConfig, SearchOutcome, SelectedImage
 from .pipeline import SearchPipeline
 
-PLUGIN_VERSION = "v3.0.6"
+PLUGIN_VERSION = "v3.0.7"
 FALLBACK_CACHE_TTL = 300.0
 SEARCH_TIMEOUT_SECONDS = 90
 FallbackKey = Tuple[str, str]
@@ -152,10 +152,15 @@ class SouTuShenQiPlugin(Star):
             self._fallback_cache.pop(key, None)
             self._pending_searches[key] = token
 
+        deadline = time.monotonic() + SEARCH_TIMEOUT_SECONDS
+
         async def _execute_search() -> SearchOutcome:
             provider_id, provider = ("", None)
             if use_vlm:
                 provider_id, provider = await self._resolve_vlm(event)
+            remaining = max(0.001, deadline - time.monotonic())
+            # Reserve a tiny sliver for outer cleanup so partial top-up results return cleanly before hard timeout.
+            inner_budget = max(0.001, remaining - 0.05) if remaining > 0.2 else remaining * 0.85
             return await self.pipeline.search(
                 keyword=keyword,
                 description=description,
@@ -168,6 +173,7 @@ class SouTuShenQiPlugin(Star):
                 vlm_provider_id=provider_id,
                 vlm_provider=provider,
                 keep_fallback=key is not None,
+                total_timeout=inner_budget,
             )
 
         try:
