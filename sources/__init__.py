@@ -115,8 +115,14 @@ class SourceRouter:
         )
         seen_urls: Set[str] = set()
 
+        active_sources = [s for s in chain if not self._is_in_cooldown(s.name)]
+        if not active_sources and chain:
+            # Never leave all sources unavailable at once; probe the source closest to recovery.
+            earliest = min(chain, key=lambda s: self._cooldown_until.get(s.name, 0.0))
+            active_sources = [earliest]
+
         for source in chain:
-            if self._is_in_cooldown(source.name):
+            if source not in active_sources:
                 logger.debug(f"SouTuShenQi: 图源 [{source.name}] 处于冷却期，跳过。")
                 continue
 
@@ -130,11 +136,10 @@ class SourceRouter:
                 self._record_failure(source.name)
                 continue
 
-            if not batch:
-                self._record_failure(source.name)
-                continue
-
+            # A completed response (even an empty list for a rare query) means the service is healthy.
             self._record_success(source.name)
+            if not batch:
+                continue
 
             fresh: List[ImageCandidate] = []
             seen_hashes: Set[str] = set()

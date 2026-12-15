@@ -10,7 +10,7 @@ from typing import List, Set
 import aiohttp
 
 from ..models import ImageCandidate
-from .base import BaseImageSource, DEFAULT_UA, is_valid_image_url, normalize_url
+from .base import BaseImageSource, DEFAULT_UA, SourceRequestError, is_valid_image_url, normalize_url
 
 from astrbot.api import logger
 
@@ -90,6 +90,9 @@ class BingAsyncSource(BaseImageSource):
         }
         timeout = aiohttp.ClientTimeout(total=10)
 
+        had_success_response = False
+        last_error: Exception | None = None
+
         for host in self.HOSTS:
             first = 0
             max_pages = 3
@@ -107,10 +110,13 @@ class BingAsyncSource(BaseImageSource):
                 try:
                     async with session.get(url, headers=headers, timeout=timeout) as resp:
                         if resp.status != 200:
+                            last_error = SourceRequestError(f"BingAsync ({host}) HTTP {resp.status}")
                             break
                         body = await resp.text(errors="ignore")
+                        had_success_response = True
                 except Exception as exc:
                     logger.debug(f"BingAsync ({host}) request failed: {exc}")
+                    last_error = exc
                     break
 
                 batch = _parse_bing_async_html(body, limit - len(results), seen)
@@ -126,5 +132,8 @@ class BingAsyncSource(BaseImageSource):
 
             if results:
                 break
+
+        if not results and not had_success_response and last_error is not None:
+            raise SourceRequestError(f"BingAsync all hosts failed: {last_error}") from last_error
 
         return results[:limit]

@@ -8,7 +8,7 @@ from typing import Any, List, Optional, Set
 import aiohttp
 
 from ..models import ImageCandidate
-from .base import BaseImageSource, DEFAULT_UA, is_valid_image_url, normalize_url
+from .base import BaseImageSource, DEFAULT_UA, SourceRequestError, is_valid_image_url, normalize_url
 
 from astrbot.api import logger
 
@@ -114,7 +114,7 @@ class SoutushenqiBrowserSource(BaseImageSource):
     ) -> List[ImageCandidate]:
         browser = await self._get_browser()
         if browser is None:
-            return []
+            raise SourceRequestError("Soutushenqi browser unavailable")
 
         self._ensure_primitives()
         assert self._sem is not None
@@ -235,6 +235,8 @@ class SoutushenqiBrowserSource(BaseImageSource):
                 raise
             except Exception as exc:
                 logger.warning(f"Soutushenqi 浏览器图源抓取异常: {exc}")
+                if not results:
+                    raise SourceRequestError(f"Soutushenqi browser scrape failed: {exc}") from exc
             finally:
                 if page is not None:
                     if response_listener is not None:

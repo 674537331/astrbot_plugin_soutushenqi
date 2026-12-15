@@ -67,6 +67,25 @@ def is_similar_hash(new_hash: int, seen_hashes: List[int], max_distance: int = 5
     return any(hamming_distance(new_hash, existing) <= max_distance for existing in seen_hashes)
 
 
+def _has_alpha_channel(img: Image.Image) -> bool:
+    return img.mode in ("RGBA", "LA") or (
+        img.mode == "P" and "transparency" in img.info
+    )
+
+
+def _has_visible_content(img: Image.Image, min_opaque_ratio: float = 0.02) -> bool:
+    """Reject fully transparent or nearly blank alpha images."""
+    if not _has_alpha_channel(img):
+        return True
+    alpha = img.convert("RGBA").split()[-1].resize((64, 64), Image.Resampling.BILINEAR)
+    getter = getattr(alpha, "get_flattened_data", alpha.getdata)
+    pixels = list(getter())
+    if not pixels:
+        return False
+    opaque = sum(1 for a in pixels if a >= 16)
+    return (opaque / len(pixels)) >= min_opaque_ratio
+
+
 def inspect_image_sync(
     img_bytes: bytes,
     min_resolution: int = 0,
@@ -82,6 +101,8 @@ def inspect_image_sync(
                 return False, width, height, 0
             ratio = max(width / height, height / width)
             if max_aspect_ratio > 0 and ratio > max_aspect_ratio:
+                return False, width, height, 0
+            if not _has_visible_content(img):
                 return False, width, height, 0
             dhash = compute_dhash(img)
             return True, width, height, dhash
@@ -167,10 +188,7 @@ def prepare_thumb_for_vlm_sync(raw: bytes, max_edge: int = 768) -> Optional[byte
 
 def _flatten_rgb_variants(img: Image.Image) -> List[Image.Image]:
     """Return RGB representations; for transparent images test white and black mattes."""
-    has_alpha = img.mode in ("RGBA", "LA") or (
-        img.mode == "P" and "transparency" in img.info
-    )
-    if not has_alpha:
+    if not _has_alpha_channel(img):
         return [img.convert("RGB")]
     rgba = img.convert("RGBA")
     alpha = rgba.split()[-1]
@@ -183,23 +201,41 @@ def _flatten_rgb_variants(img: Image.Image) -> List[Image.Image]:
 
 
 def matches_preview_sync(original: bytes, preview: bytes) -> bool:
-    """Reject obvious placeholder images while allowing resized, center-cropped, and transparent PNG previews."""
+    """Reject blank transparent or placeholder originals while allowing resized/cropped/transparent matches."""
     if original is preview:
         return True
     try:
         with Image.open(io.BytesIO(original)) as full, Image.open(io.BytesIO(preview)) as thumb:
+            if not _has_visible_content(full):
+                return False
             full.thumbnail((256, 256))
             thumb.thumbnail((256, 256))
-            references = [v.resize((24, 24)) for v in _flatten_rgb_variants(thumb)]
-            # Downsampling suppresses JPEG artifacts. Compare RGB as well as structure
-            # because different solid-color images can have identical dHashes.
+            ref_variants = _flatten_rgb_variants(thumb)
+            ref_data = [
+                (
+                    v.resize((24, 24)),
+                    sum(ImageStat.Stat(v.resize((24, 24))).stddev) / 3,
+                    compute_dhash(v),
+                )
+                for v in ref_variants
+            ]
+            # Compare RGB, contrast variance, and dHash structure so blank/solid placeholders
+            # cannot slip through against a mostly-white preview containing a small subject.
             for rgb in _flatten_rgb_variants(full):
                 for view in (rgb, ImageOps.fit(rgb, thumb.size)):
                     sample = view.resize((24, 24))
-                    for reference in references:
+                    sample_std = sum(ImageStat.Stat(sample).stddev) / 3
+                    sample_hash = compute_dhash(view)
+                    for reference, ref_std, ref_hash in ref_data:
                         diff = ImageChops.difference(sample, reference)
-                        if sum(ImageStat.Stat(diff).mean) / 3 <= 40:
-                            return True
+                        if sum(ImageStat.Stat(diff).mean) / 3 > 40:
+                            continue
+                        if ref_std >= 12.0:
+                            if sample_std < max(5.0, ref_std * 0.25):
+                                continue
+                            if hamming_distance(sample_hash, ref_hash) > 20:
+                                continue
+                        return True
     except (ValueError, OSError, Image.DecompressionBombError):
         return False
     return False

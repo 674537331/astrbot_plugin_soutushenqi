@@ -7,7 +7,7 @@ from typing import List, Set
 import aiohttp
 
 from ..models import ImageCandidate
-from .base import BaseImageSource, DEFAULT_UA, is_valid_image_url
+from .base import BaseImageSource, DEFAULT_UA, SourceRequestError, is_valid_image_url
 
 from astrbot.api import logger
 
@@ -37,11 +37,13 @@ class WallhavenSource(BaseImageSource):
         try:
             async with session.get(url, headers=headers, timeout=timeout) as resp:
                 if resp.status != 200:
-                    return []
+                    raise SourceRequestError(f"Wallhaven HTTP {resp.status}")
                 payload = await resp.json(content_type=None)
+        except SourceRequestError:
+            raise
         except Exception as exc:
             logger.debug(f"Wallhaven request failed: {exc}")
-            return []
+            raise SourceRequestError(f"Wallhaven request failed: {exc}") from exc
 
         items = payload.get("data")
         if not isinstance(items, list):

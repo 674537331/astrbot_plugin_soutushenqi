@@ -347,6 +347,18 @@ class CoreUnitTests(unittest.TestCase):
 
         self.assertTrue(matches_preview_sync(orig_png, white_thumb))
 
+        # Completely transparent 800x800 PNG must be rejected by both inspect and preview matching.
+        blank_rgba = Image.new("RGBA", (800, 800), (0, 0, 0, 0))
+        blank_buf = io.BytesIO()
+        blank_rgba.save(blank_buf, format="PNG")
+        blank_png = blank_buf.getvalue()
+        self.assertFalse(inspect_image_sync(blank_png, min_resolution=500)[0])
+        self.assertFalse(matches_preview_sync(blank_png, white_thumb))
+
+        # Solid-white opaque placeholder must also fail structural match against structured preview.
+        solid_white = _make_image_bytes(800, 800, (255, 255, 255), pattern=0, fmt="PNG")
+        self.assertFalse(matches_preview_sync(solid_white, white_thumb))
+
     def test_static_compliance_no_core_logging_or_pydantic(self):
         py_files = [
             *PLUGIN_ROOT.glob("*.py"),
@@ -555,6 +567,46 @@ class PipelineRegressionTests(unittest.IsolatedAsyncioTestCase):
         router._cooldown_until["wallhaven"] = 0.001
         _ = [b async for b in router.iter_candidate_batches(None, "wallpaper", 5, category="wallpaper")]
         self.assertEqual(router.wallhaven.search.await_count, 3)
+
+    async def test_empty_results_never_trip_circuit_breaker(self):
+        router = SourceRouter()
+
+        async def bing_search(session, keyword, limit, min_resolution=0):
+            return [self.first] if keyword == "cat" else []
+
+        async def so360_search(session, keyword, limit, min_resolution=0):
+            return [self.second] if keyword == "cat" else []
+
+        router.bing.search = AsyncMock(side_effect=bing_search)
+        router.so360.search = AsyncMock(side_effect=so360_search)
+
+        for rare in ("rare_word_1", "rare_word_2"):
+            batches = [b async for b in router.iter_candidate_batches(None, rare, 5)]
+            self.assertEqual(batches, [])
+
+        # Neither Bing nor 360 should be in cooldown after normal empty results.
+        batches = [b async for b in router.iter_candidate_batches(None, "cat", 5)]
+        self.assertEqual([b[0].full_url for b in batches], [self.first.full_url, self.second.full_url])
+
+    async def test_pipeline_rejects_blank_transparent_original(self):
+        rgba = Image.new("RGBA", (600, 600), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(rgba)
+        draw.ellipse([180, 180, 420, 420], fill=(220, 40, 60, 255))
+        white_bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        white_bg.paste(rgba, mask=rgba.split()[-1])
+        white_bg.thumbnail((200, 200), Image.Resampling.LANCZOS)
+        thumb_buf = io.BytesIO()
+        white_bg.save(thumb_buf, format="JPEG", quality=85)
+
+        blank_rgba = Image.new("RGBA", (800, 800), (0, 0, 0, 0))
+        blank_buf = io.BytesIO()
+        blank_rgba.save(blank_buf, format="PNG")
+
+        self.downloader.payloads["t1"] = thumb_buf.getvalue()
+        self.downloader.payloads["hd1"] = blank_buf.getvalue()
+        judge = AsyncMock(return_value=VLMSelectionResult([0, 1], 5))
+        result = await self.search(custom_vlm_judge=judge)
+        self.assertEqual([image.url for image in result.images], ["hd2"])
 
 
 def _load_plugin_entry():

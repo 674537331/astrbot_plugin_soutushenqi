@@ -8,7 +8,7 @@ from typing import List, Set
 import aiohttp
 
 from ..models import ImageCandidate
-from .base import BaseImageSource, DEFAULT_UA, is_valid_image_url, normalize_url
+from .base import BaseImageSource, DEFAULT_UA, SourceRequestError, is_valid_image_url, normalize_url
 
 from astrbot.api import logger
 
@@ -43,18 +43,24 @@ class So360ImageSource(BaseImageSource):
         timeout = aiohttp.ClientTimeout(total=10)
 
         sn = 0
-        for _ in range(2):
+        for page_idx in range(2):
             if len(results) >= limit:
                 break
             url = f"https://image.so.com/j?q={encoded_q}&sn={sn}&pn=60"
             try:
                 async with session.get(url, headers=headers, timeout=timeout) as resp:
                     if resp.status != 200:
+                        if page_idx == 0:
+                            raise SourceRequestError(f"So360 HTTP {resp.status}")
                         break
                     text = await resp.text(errors="ignore")
                     payload = json.loads(text)
+            except SourceRequestError:
+                raise
             except Exception as exc:
                 logger.debug(f"So360 request failed: {exc}")
+                if page_idx == 0:
+                    raise SourceRequestError(f"So360 request failed: {exc}") from exc
                 break
 
             items = payload.get("list")

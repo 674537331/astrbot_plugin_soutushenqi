@@ -86,6 +86,10 @@ def normalize_url(url: str) -> str:
     return url
 
 
+class SourceRequestError(Exception):
+    """Raised by an image source when a transport, HTTP, or parsing failure occurs."""
+
+
 class BaseImageSource(ABC):
     """Abstract interface for all image search backends."""
 

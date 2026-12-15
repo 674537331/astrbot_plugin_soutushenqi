@@ -15,7 +15,7 @@ from astrbot.api.star import Context, Star, register
 from .models import SearchConfig, SearchOutcome, SelectedImage
 from .pipeline import SearchPipeline
 
-PLUGIN_VERSION = "v3.0.3"
+PLUGIN_VERSION = "v3.0.4"
 FALLBACK_CACHE_TTL = 300.0
 SEARCH_TIMEOUT_SECONDS = 90
 FallbackKey = Tuple[str, str]

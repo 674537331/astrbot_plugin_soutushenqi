@@ -7,7 +7,7 @@ from typing import List, Set
 import aiohttp
 
 from ..models import ImageCandidate
-from .base import BaseImageSource, is_valid_image_url
+from .base import BaseImageSource, SourceRequestError, is_valid_image_url
 
 from astrbot.api import logger
 
@@ -41,11 +41,13 @@ class WikimediaCommonsSource(BaseImageSource):
         try:
             async with session.get(url, headers=headers, timeout=timeout) as resp:
                 if resp.status != 200:
-                    return []
+                    raise SourceRequestError(f"Wikimedia HTTP {resp.status}")
                 payload = await resp.json(content_type=None)
+        except SourceRequestError:
+            raise
         except Exception as exc:
             logger.debug(f"Wikimedia request failed: {exc}")
-            return []
+            raise SourceRequestError(f"Wikimedia request failed: {exc}") from exc
 
         pages = payload.get("query", {}).get("pages", {})
         if not isinstance(pages, dict):
