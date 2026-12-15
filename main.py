@@ -4,10 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from typing import Callable, Dict, List, Optional, Tuple
-
-from pydantic import Field
-from pydantic.dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
 
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
@@ -15,19 +12,10 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import Provider, ProviderRequest
 from astrbot.api.star import Context, Star, register
 
-# Dual-version AstrBot import shim: v4.30+ public API first, v4.10~v4.29 core path fallback.
-try:
-    from astrbot.api import FunctionTool, ToolExecResult
-    from astrbot.api.agents import AstrAgentContext, ContextWrapper
-except ImportError:
-    from astrbot.core.agent.run_context import ContextWrapper
-    from astrbot.core.agent.tool import FunctionTool, ToolExecResult
-    from astrbot.core.astr_agent_context import AstrAgentContext
-
 from .models import SearchConfig, SearchOutcome, SelectedImage
 from .pipeline import SearchPipeline
 
-PLUGIN_VERSION = "v3.0.2"
+PLUGIN_VERSION = "v3.0.3"
 FALLBACK_CACHE_TTL = 300.0
 SEARCH_TIMEOUT_SECONDS = 90
 FallbackKey = Tuple[str, str]
@@ -69,96 +57,6 @@ def parse_search_command_args(raw_message: str) -> Tuple[str, str, int]:
     return parts[0].strip(), parts[1].strip(), count
 
 
-@dataclass
-class SearchImageFunctionTool(FunctionTool[AstrAgentContext]):
-    name: str = "search_image_tool"
-    description: str = (
-        "搜索网络上的高清图片并发送给用户。适用于用户主动要求搜图/找图/看图，"
-        "或在解释明确实体（人物、装备、景点、动植物等）需要配图时调用。"
-        "支持一次搜索 1~4 张图片，并可按场景选择图源类别。"
-    )
-    plugin_callback: Optional[Callable] = Field(default=None, exclude=True)
-    parameters: dict = Field(
-        default_factory=lambda: {
-            "type": "object",
-            "properties": {
-                "keyword": {
-                    "type": "string",
-                    "description": "精准简洁的搜索关键词（例如“歼35A 战斗机”“初音未来 蓝发壁纸”）。",
-                },
-                "description": {
-                    "type": "string",
-                    "description": (
-                        "期望画面的核心视觉描述，仅描述核心主体与基础画风，"
-                        "禁止凭空捏造罕见动作或细枝末节以免误杀合格候选图。"
-                    ),
-                },
-                "count": {
-                    "type": "integer",
-                    "description": "期望发送的图片数量（1~4，默认 1）。",
-                },
-                "category": {
-                    "type": "string",
-                    "enum": ["general", "wiki", "anime", "wallpaper"],
-                    "description": "图片类型：general(通用)、wiki(百科/实体科普)、anime(二次元/插画)、wallpaper(高清壁纸)。",
-                },
-                "is_explanation": {
-                    "type": "boolean",
-                    "description": "解答实体科普时主动配图设为 true；用户明确要求搜图设为 false。",
-                },
-            },
-            "required": ["keyword", "description"],
-        }
-    )
-
-    async def call(self, ctx: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
-        keyword = str(kwargs.get("keyword") or "").strip()
-        description = str(kwargs.get("description") or keyword).strip()
-        is_explanation = str(kwargs.get("is_explanation", False)).lower() in ("true", "1")
-        category = str(kwargs.get("category") or ("wiki" if is_explanation else "general")).strip()
-        try:
-            count = max(1, min(int(kwargs.get("count", 1)), 4))
-        except (TypeError, ValueError):
-            count = 1
-
-        event = ctx.context.event
-        if not keyword:
-            return "工具调用失败：缺少必需参数 keyword。"
-        if not self.plugin_callback:
-            return "工具调用失败：插件实例回调未绑定。"
-
-        return await self.plugin_callback(
-            event=event,
-            keyword=keyword,
-            description=description,
-            count=count,
-            category=category,
-            is_explanation=is_explanation,
-        )
-
-
-@dataclass
-class SendFallbackImageTool(FunctionTool[AstrAgentContext]):
-    name: str = "send_last_fallback_image"
-    description: str = (
-        "当上一次搜图因匹配度不足未发送图片，而用户后续表示“发首图/备选图来看看”时，"
-        "调用此工具将最近一次缓存的备选首图发送给用户。"
-    )
-    plugin_callback: Optional[Callable] = Field(default=None, exclude=True)
-    parameters: dict = Field(
-        default_factory=lambda: {
-            "type": "object",
-            "properties": {},
-        }
-    )
-
-    async def call(self, ctx: ContextWrapper[AstrAgentContext], **kwargs) -> ToolExecResult:
-        event = ctx.context.event
-        if not self.plugin_callback:
-            return "工具调用失败：插件实例回调未绑定。"
-        return await self.plugin_callback(event)
-
-
 @register(
     "astrbot_plugin_soutushenqi",
     "RyanVaderAN",
@@ -173,25 +71,6 @@ class SouTuShenQiPlugin(Star):
         self._fallback_cache: Dict[FallbackKey, Tuple[float, str, SelectedImage]] = {}
         self._pending_searches: Dict[FallbackKey, object] = {}
 
-        search_tool = SearchImageFunctionTool()
-        if not self.config.get("enable_explanation_image", True):
-            search_tool.description = "仅在用户明确要求搜图、找图或看图时调用，可发送 1~4 张图片。"
-            search_tool.parameters["properties"].pop("is_explanation")
-        search_tool.plugin_callback = self._execute_search_tool
-
-        fallback_tool = SendFallbackImageTool()
-        fallback_tool.plugin_callback = self._execute_fallback_tool
-
-        try:
-            self.context.add_llm_tools(search_tool, fallback_tool)
-        except TypeError:
-            # Older v4 builds where add_llm_tools accepts one tool per call
-            self.context.add_llm_tools(search_tool)
-            self.context.add_llm_tools(fallback_tool)
-        except AttributeError:
-            tool_mgr = self.context.provider_manager.llm_tools
-            tool_mgr.func_list.extend([search_tool, fallback_tool])
-
     async def terminate(self):
         self._pending_searches.clear()
         await self.pipeline.close()
@@ -203,7 +82,11 @@ class SouTuShenQiPlugin(Star):
 
     def _session_key(self, event: AstrMessageEvent) -> Optional[FallbackKey]:
         origin = getattr(event, "unified_msg_origin", None)
-        sender = event.get_sender_id()
+        getter = getattr(event, "get_sender_id", None)
+        try:
+            sender = getter() if callable(getter) else None
+        except Exception:
+            sender = None
         if not origin or not sender:
             return None
         return str(origin), str(sender)
@@ -363,6 +246,53 @@ class SouTuShenQiPlugin(Star):
         if img.title:
             yield event.plain_result(f"以上为【{keyword}】的备选首图（来源：{img.source} | {img.title}）")
 
+    @filter.llm_tool(name="search_image_tool")
+    async def tool_search_image(
+        self,
+        event: AstrMessageEvent,
+        keyword: str,
+        description: str = "",
+        count: int = 1,
+        category: str = "",
+        is_explanation: bool = False,
+    ) -> str:
+        """搜索网络上的高清图片并发送给用户。适用于用户主动要求搜图/找图/看图，或在科普明确实体需要配图时调用。
+
+        Args:
+            keyword(string): 精准简洁的搜索关键词（例如“歼35A 战斗机”“初音未来 蓝发壁纸”）。
+            description(string): 期望画面的核心视觉描述，仅描述核心主体与基础画风，禁止凭空捏造罕见动作或细枝末节。
+            count(number): 期望发送的图片数量（1~4，默认 1）。
+            category(string): 图片类型，可选 general(通用)、wiki(百科科普)、anime(二次元/插画)、wallpaper(高清壁纸)。
+            is_explanation(boolean): 解答实体科普时主动配图设为 true；用户明确要求搜图设为 false。
+        """
+        clean_keyword = str(keyword or "").strip()
+        if not clean_keyword:
+            return "工具调用失败：缺少必需参数 keyword。"
+
+        clean_desc = str(description or clean_keyword).strip()
+        is_exp = str(is_explanation).lower() in ("true", "1")
+        clean_cat = str(category or ("wiki" if is_exp else "general")).strip().lower()
+        if clean_cat not in ("general", "wiki", "anime", "wallpaper"):
+            clean_cat = "wiki" if is_exp else "general"
+        try:
+            safe_count = max(1, min(int(count), 4))
+        except (TypeError, ValueError):
+            safe_count = 1
+
+        return await self._execute_search_tool(
+            event=event,
+            keyword=clean_keyword,
+            description=clean_desc,
+            count=safe_count,
+            category=clean_cat,
+            is_explanation=is_exp,
+        )
+
+    @filter.llm_tool(name="send_last_fallback_image")
+    async def tool_send_fallback(self, event: AstrMessageEvent) -> str:
+        """当上一次搜图因匹配度不足未发送图片，而用户后续表示想看备选首图时，发送最近一次缓存的备选首图。"""
+        return await self._execute_fallback_tool(event)
+
     async def _execute_search_tool(
         self,
         *,
@@ -463,5 +393,9 @@ class SouTuShenQiPlugin(Star):
         if self.config.get("enable_explanation_image", True):
             rules.append(
                 "3. 科普明确实体（人物、武器装备、景点、动植物等）且附图有帮助时，可调用 `search_image_tool`（`is_explanation=true`, `category='wiki'`）。"
+            )
+        else:
+            rules.append(
+                "3. 百科自动配图已关闭：除非用户明确要求找图/看图，否则不要主动调用 `search_image_tool`。"
             )
         req.system_prompt += "\n".join(rules)

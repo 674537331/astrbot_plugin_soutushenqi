@@ -97,6 +97,7 @@ class SafeImageDownloader:
     def __init__(self, concurrency: int = 16):
         self._concurrency = concurrency
         self._session: Optional[aiohttp.ClientSession] = None
+        self._source_session: Optional[aiohttp.ClientSession] = None
         self._semaphore: Optional[asyncio.Semaphore] = None
         self._lock: Optional[asyncio.Lock] = None
 
@@ -107,6 +108,7 @@ class SafeImageDownloader:
             self._semaphore = asyncio.Semaphore(self._concurrency)
 
     async def get_session(self) -> aiohttp.ClientSession:
+        """SSRF-guarded session for fetching untrusted third-party image URLs."""
         self._ensure_primitives()
         assert self._lock is not None
         async with self._lock:
@@ -116,8 +118,28 @@ class SafeImageDownloader:
                     limit=64,
                     ttl_dns_cache=300,
                 )
-                self._session = aiohttp.ClientSession(connector=connector)
+                self._session = aiohttp.ClientSession(
+                    connector=connector,
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                )
         return self._session
+
+    async def get_source_session(self) -> aiohttp.ClientSession:
+        """Cookie-free, proxy-aware session for querying trusted image search APIs."""
+        self._ensure_primitives()
+        assert self._lock is not None
+        async with self._lock:
+            if self._source_session is None or self._source_session.closed:
+                connector = aiohttp.TCPConnector(
+                    limit=32,
+                    ttl_dns_cache=300,
+                )
+                self._source_session = aiohttp.ClientSession(
+                    connector=connector,
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                    trust_env=True,
+                )
+        return self._source_session
 
     async def close(self) -> None:
         self._ensure_primitives()
@@ -126,6 +148,9 @@ class SafeImageDownloader:
             if self._session and not self._session.closed:
                 await self._session.close()
                 self._session = None
+            if self._source_session and not self._source_session.closed:
+                await self._source_session.close()
+                self._source_session = None
             self._semaphore = None
 
     async def fetch_bytes(

@@ -126,6 +126,7 @@ class SoutushenqiBrowserSource(BaseImageSource):
         async with self._sem:
             context = None
             page = None
+            response_listener = None
             try:
                 context = await browser.new_context(
                     user_agent=DEFAULT_UA,
@@ -199,7 +200,8 @@ class SoutushenqiBrowserSource(BaseImageSource):
                     if len(results) >= limit:
                         enough_event.set()
 
-                page.on("response", _handle_response)
+                response_listener = _handle_response
+                page.on("response", response_listener)
 
                 search_url = (
                     f"https://www.soutushenqi.com/image/search?searchWord={urllib.parse.quote(keyword)}"
@@ -235,6 +237,11 @@ class SoutushenqiBrowserSource(BaseImageSource):
                 logger.warning(f"Soutushenqi 浏览器图源抓取异常: {exc}")
             finally:
                 if page is not None:
+                    if response_listener is not None:
+                        try:
+                            page.remove_listener("response", response_listener)
+                        except Exception:
+                            pass
                     try:
                         await asyncio.wait_for(page.close(), timeout=2.0)
                     except Exception:

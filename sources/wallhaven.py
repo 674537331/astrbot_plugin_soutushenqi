@@ -32,7 +32,7 @@ class WallhavenSource(BaseImageSource):
             f"&purity=100&sorting=relevance&page=1"
         )
         headers = {"User-Agent": DEFAULT_UA}
-        timeout = aiohttp.ClientTimeout(total=10)
+        timeout = aiohttp.ClientTimeout(total=8, connect=4)
 
         try:
             async with session.get(url, headers=headers, timeout=timeout) as resp:

@@ -165,23 +165,41 @@ def prepare_thumb_for_vlm_sync(raw: bytes, max_edge: int = 768) -> Optional[byte
         return None
 
 
+def _flatten_rgb_variants(img: Image.Image) -> List[Image.Image]:
+    """Return RGB representations; for transparent images test white and black mattes."""
+    has_alpha = img.mode in ("RGBA", "LA") or (
+        img.mode == "P" and "transparency" in img.info
+    )
+    if not has_alpha:
+        return [img.convert("RGB")]
+    rgba = img.convert("RGBA")
+    alpha = rgba.split()[-1]
+    variants: List[Image.Image] = []
+    for bg_color in ((255, 255, 255), (0, 0, 0)):
+        bg = Image.new("RGB", rgba.size, bg_color)
+        bg.paste(rgba, mask=alpha)
+        variants.append(bg)
+    return variants
+
+
 def matches_preview_sync(original: bytes, preview: bytes) -> bool:
-    """Reject obvious placeholder images while allowing resized and center-cropped previews."""
+    """Reject obvious placeholder images while allowing resized, center-cropped, and transparent PNG previews."""
     if original is preview:
         return True
     try:
         with Image.open(io.BytesIO(original)) as full, Image.open(io.BytesIO(preview)) as thumb:
             full.thumbnail((256, 256))
             thumb.thumbnail((256, 256))
-            rgb = full.convert("RGB")
-            reference = thumb.convert("RGB").resize((24, 24))
+            references = [v.resize((24, 24)) for v in _flatten_rgb_variants(thumb)]
             # Downsampling suppresses JPEG artifacts. Compare RGB as well as structure
             # because different solid-color images can have identical dHashes.
-            for view in (rgb, ImageOps.fit(rgb, thumb.size)):
-                sample = view.resize(reference.size)
-                diff = ImageChops.difference(sample, reference)
-                if sum(ImageStat.Stat(diff).mean) / 3 <= 40:
-                    return True
+            for rgb in _flatten_rgb_variants(full):
+                for view in (rgb, ImageOps.fit(rgb, thumb.size)):
+                    sample = view.resize((24, 24))
+                    for reference in references:
+                        diff = ImageChops.difference(sample, reference)
+                        if sum(ImageStat.Stat(diff).mean) / 3 <= 40:
+                            return True
     except (ValueError, OSError, Image.DecompressionBombError):
         return False
     return False

@@ -97,7 +97,10 @@ class SearchPipeline:
     async def _candidate_batches(
         self, keyword: str, category: str, limit: int, config: SearchConfig,
     ) -> AsyncIterator[List[ImageCandidate]]:
-        session = await self.downloader.get_session()
+        get_source_session = getattr(
+            self.downloader, "get_source_session", self.downloader.get_session
+        )
+        session = await get_source_session()
         options = dict(
             limit=limit,
             category=category,
@@ -499,7 +502,11 @@ class SearchPipeline:
             current_keyword = refined
 
         # Only a completed, low-confidence judgement may produce a user-visible fallback.
-        assert last_miss is not None
+        if last_miss is None:
+            return SearchOutcome(
+                error="未找到可用的候选图片。",
+                used_keyword=current_keyword,
+            )
         used_keyword, result, reviewed = last_miss
         fallback_img = None
         if keep_fallback or miss_strategy == "fallback":

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import importlib
 import io
 import json
@@ -331,6 +330,34 @@ class CoreUnitTests(unittest.TestCase):
         self.assertIn("vlm_input_mode", data)
         self.assertIn("enable_soutushenqi_browser", data)
 
+    def test_transparent_png_matches_white_matted_preview(self):
+        rgba = Image.new("RGBA", (600, 600), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(rgba)
+        draw.ellipse([180, 180, 420, 420], fill=(220, 40, 60, 255))
+        orig_buf = io.BytesIO()
+        rgba.save(orig_buf, format="PNG")
+        orig_png = orig_buf.getvalue()
+
+        white_bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        white_bg.paste(rgba, mask=rgba.split()[-1])
+        white_bg.thumbnail((200, 200), Image.Resampling.LANCZOS)
+        thumb_buf = io.BytesIO()
+        white_bg.save(thumb_buf, format="JPEG", quality=85)
+        white_thumb = thumb_buf.getvalue()
+
+        self.assertTrue(matches_preview_sync(orig_png, white_thumb))
+
+    def test_static_compliance_no_core_logging_or_pydantic(self):
+        py_files = [
+            *PLUGIN_ROOT.glob("*.py"),
+            *(PLUGIN_ROOT / "sources").glob("*.py"),
+        ]
+        for path in py_files:
+            content = path.read_text(encoding="utf-8")
+            self.assertNotIn("astrbot.core", content, f"Private astrbot.core import in {path}")
+            self.assertNotIn("import logging", content, f"Built-in logging import in {path}")
+            self.assertNotIn("pydantic", content, f"Undeclared pydantic import in {path}")
+
     def test_command_arg_parser(self):
         parse_fn = _load_plugin_entry().parse_search_command_args
 
@@ -505,29 +532,50 @@ class PipelineRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.match.assert_not_awaited()
 
 
+    async def test_source_router_circuit_breaker_skips_failing_source(self):
+        router = SourceRouter()
+        router.wallhaven.search = AsyncMock(side_effect=asyncio.TimeoutError())
+        router.bing.search = AsyncMock(return_value=[self.first])
+        router.so360.search = AsyncMock(return_value=[])
+
+        for _ in range(3):
+            batches = [
+                b async for b in router.iter_candidate_batches(
+                    None, "wallpaper", 5, category="wallpaper"
+                )
+            ]
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(batches[0][0].full_url, self.first.full_url)
+
+        # Wallhaven fails twice -> enters cooldown and is skipped on the 3rd query.
+        self.assertEqual(router.wallhaven.search.await_count, 2)
+        self.assertEqual(router.bing.search.await_count, 3)
+
+        # Simulate cooldown expiry -> Wallhaven is retried again.
+        router._cooldown_until["wallhaven"] = 0.001
+        _ = [b async for b in router.iter_candidate_batches(None, "wallpaper", 5, category="wallpaper")]
+        self.assertEqual(router.wallhaven.search.await_count, 3)
+
+
 def _load_plugin_entry():
     """Load the real handlers without importing AstrBot or registering global tools."""
     class Star:
         def __init__(self, context):
             self.context = context
 
-    class Tool:
-        @classmethod
-        def __class_getitem__(cls, item):
-            return cls
-
-    def decorator(*args):
+    def decorator(*args, **kwargs):
         return lambda func: func
-
-    def field(*, exclude=False, **kwargs):
-        return dataclasses.field(**kwargs)
 
     components = types.SimpleNamespace(Image=types.SimpleNamespace(fromBytes=bytes))
     api = types.SimpleNamespace(
-        logger=astrbot_logger, FunctionTool=Tool, ToolExecResult=str,
+        logger=astrbot_logger,
         message_components=components,
     )
-    filters = types.SimpleNamespace(command=decorator, on_llm_request=decorator)
+    filters = types.SimpleNamespace(
+        command=decorator,
+        llm_tool=decorator,
+        on_llm_request=decorator,
+    )
     modules = {
         "astrbot": types.SimpleNamespace(api=api),
         "astrbot.api": api,
@@ -535,9 +583,6 @@ def _load_plugin_entry():
         "astrbot.api.event": types.SimpleNamespace(AstrMessageEvent=object, filter=filters),
         "astrbot.api.provider": types.SimpleNamespace(Provider=object, ProviderRequest=object),
         "astrbot.api.star": types.SimpleNamespace(Context=object, Star=Star, register=decorator),
-        "astrbot.api.agents": types.SimpleNamespace(AstrAgentContext=object, ContextWrapper=object),
-        "pydantic": types.SimpleNamespace(Field=field),
-        "pydantic.dataclasses": dataclasses,
     }
     with patch.dict(sys.modules, modules):
         return importlib.import_module(f"{PKG_NAME}.main")
@@ -576,15 +621,16 @@ class EntryRegressionTests(unittest.IsolatedAsyncioTestCase):
         return [msg async for msg in self.bot.cmd_search_image(event)]
 
     async def test_disabled_explanation_stops_before_status_and_search(self):
-        self.context.add_llm_tools = lambda *tools: setattr(self, "tools", tools)
         bot = self.entry.SouTuShenQiPlugin(self.context, {
             "enable_explanation_image": False, "notify_on_explanation": True,
         })
         bot.pipeline.search = AsyncMock()
         event = self.event("A")
-        ctx = types.SimpleNamespace(context=types.SimpleNamespace(event=event))
-        self.assertNotIn("is_explanation", self.tools[0].parameters["properties"])
-        await self.tools[0].call(ctx, keyword="cat", is_explanation=True)
+        req = types.SimpleNamespace(system_prompt="")
+        await bot.inject_explanation_instruction(event, req)
+        self.assertIn("百科自动配图已关闭", req.system_prompt)
+        msg = await bot.tool_search_image(event, keyword="cat", description="cat", is_explanation=True)
+        self.assertIn("已关闭百科自动配图", msg)
         bot.pipeline.search.assert_not_awaited()
         event.send.assert_not_awaited()
 

@@ -36,7 +36,7 @@ class WikimediaCommonsSource(BaseImageSource):
             f"&gsrlimit={req_limit}&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=512&format=json"
         )
         headers = {"User-Agent": WIKI_UA}
-        timeout = aiohttp.ClientTimeout(total=10)
+        timeout = aiohttp.ClientTimeout(total=8, connect=4)
 
         try:
             async with session.get(url, headers=headers, timeout=timeout) as resp:
