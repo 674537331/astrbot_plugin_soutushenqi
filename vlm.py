@@ -11,11 +11,7 @@ from typing import Any, List
 
 from .models import VLMSelectionResult
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover
-    import logging
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 
 def _extract_json_objects(text: str) -> List[str]:

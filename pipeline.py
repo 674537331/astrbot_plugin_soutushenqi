@@ -29,11 +29,7 @@ from .models import (
 from .sources import SourceRouter
 from .vlm import judge_candidates_with_vlm
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover
-    import logging
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 VLMJudgeFn = Callable[
     [List[bytes], str, int, List[str], bool, int],

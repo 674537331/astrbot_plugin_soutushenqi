@@ -10,11 +10,7 @@ import aiohttp
 from ..models import ImageCandidate
 from .base import BaseImageSource, DEFAULT_UA, is_valid_image_url, normalize_url
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover
-    import logging
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 
 def _safe_int(val: object) -> int:

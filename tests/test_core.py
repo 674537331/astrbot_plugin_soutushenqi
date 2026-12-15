@@ -6,7 +6,6 @@ import dataclasses
 import importlib
 import io
 import json
-import logging
 import sys
 import types
 import unittest
@@ -21,7 +20,35 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 PKG_NAME = "astrbot_plugin_soutushenqi_pkg"
 
 
+class _NoopLogger:
+    def debug(self, *args, **kwargs) -> None:
+        return None
+
+    def info(self, *args, **kwargs) -> None:
+        return None
+
+    def warning(self, *args, **kwargs) -> None:
+        return None
+
+    def error(self, *args, **kwargs) -> None:
+        return None
+
+    def exception(self, *args, **kwargs) -> None:
+        return None
+
+
 def _bootstrap_package() -> None:
+    if "astrbot.api" not in sys.modules:
+        try:
+            import astrbot.api  # noqa: F401
+        except ImportError:
+            stub_api = types.ModuleType("astrbot.api")
+            stub_api.logger = _NoopLogger()  # type: ignore[attr-defined]
+            stub_root = types.ModuleType("astrbot")
+            stub_root.api = stub_api  # type: ignore[attr-defined]
+            sys.modules.setdefault("astrbot", stub_root)
+            sys.modules["astrbot.api"] = stub_api
+
     if PKG_NAME in sys.modules:
         return
     pkg = types.ModuleType(PKG_NAME)
@@ -30,6 +57,8 @@ def _bootstrap_package() -> None:
 
 
 _bootstrap_package()
+
+from astrbot.api import logger as astrbot_logger  # noqa: E402
 
 from astrbot_plugin_soutushenqi_pkg.downloader import is_safe_url, resolve_referer  # noqa: E402
 from astrbot_plugin_soutushenqi_pkg.image_ops import (  # noqa: E402
@@ -407,8 +436,13 @@ class PipelineRegressionTests(unittest.IsolatedAsyncioTestCase):
                 ctx.llm_generate.side_effect = failure
             else:
                 ctx.llm_generate.return_value = failure
-            with patch("asyncio.sleep", new_callable=AsyncMock), self.assertLogs(level="WARNING"):
+            with (
+                patch("asyncio.sleep", new_callable=AsyncMock),
+                patch.object(astrbot_logger, "warning") as warn_mock,
+                patch.object(astrbot_logger, "error") as err_mock,
+            ):
                 result = await self.search(vlm_context=ctx, vlm_provider_id="a", miss_strategy="fallback")
+            self.assertTrue(warn_mock.called or err_mock.called)
             self.assertTrue(result.error)
             self.assertFalse(result.images)
             self.assertFalse(result.discarded_no_match)
@@ -490,7 +524,7 @@ def _load_plugin_entry():
 
     components = types.SimpleNamespace(Image=types.SimpleNamespace(fromBytes=bytes))
     api = types.SimpleNamespace(
-        logger=logging.getLogger("test_entry"), FunctionTool=Tool, ToolExecResult=str,
+        logger=astrbot_logger, FunctionTool=Tool, ToolExecResult=str,
         message_components=components,
     )
     filters = types.SimpleNamespace(command=decorator, on_llm_request=decorator)

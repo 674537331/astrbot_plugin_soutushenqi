@@ -27,7 +27,7 @@ except ImportError:
 from .models import SearchConfig, SearchOutcome, SelectedImage
 from .pipeline import SearchPipeline
 
-PLUGIN_VERSION = "v3.0.1"
+PLUGIN_VERSION = "v3.0.2"
 FALLBACK_CACHE_TTL = 300.0
 SEARCH_TIMEOUT_SECONDS = 90
 FallbackKey = Tuple[str, str]

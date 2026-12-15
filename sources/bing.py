@@ -12,11 +12,7 @@ import aiohttp
 from ..models import ImageCandidate
 from .base import BaseImageSource, DEFAULT_UA, is_valid_image_url, normalize_url
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover
-    import logging
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 _M_ATTR_RE = re.compile(r'\bm="(\{&quot;.*?\})"')
 _RAW_MURL_RE = re.compile(r'"murl"\s*:\s*"([^"]+)"')

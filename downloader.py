@@ -9,11 +9,7 @@ from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover - allows standalone unit tests
-    import logging
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 MAX_IMAGE_SIZE = 15 * 1024 * 1024
 MAX_REDIRECTS = 3
